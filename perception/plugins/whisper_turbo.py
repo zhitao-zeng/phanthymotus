@@ -22,6 +22,7 @@ from pathlib import Path
 
 from plugins.asr_numeric import NumericOutputNormalizer
 from plugins.numeric_dictation import normalize_long_numeric_dictation
+from plugins.whisper_pcm_gate import is_stationary_noise
 
 log = logging.getLogger(__name__)
 
@@ -132,6 +133,10 @@ class WhisperTurboAdapter:
         if not pcm:
             return "", ""
         with self._lock:
+            if is_stationary_noise(pcm):
+                self.last_language = None
+                self.last_language_probability = None
+                return "", ""
             self._start()
             handle, path = tempfile.mkstemp(prefix="whisper-turbo-", suffix=".wav")
             os.close(handle)
