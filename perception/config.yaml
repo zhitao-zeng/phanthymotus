@@ -216,14 +216,13 @@ plugins:
     # Equal-weight mean cosine, calibrated on identity-disjoint public LFW data.
     match_threshold: 0.38
     # Keep enrollment strict. Low-quality queries need a separately calibrated match.
-    query_min_face_px: 24
+    query_min_face_px: 16
     query_blur_min: 0
     low_quality_match_threshold: 0.39
     unique_enrollment_names: true
     auto_enroll_unknown: false
-    # Quality gate. A face below either bound is reported with person_id: null
-    # rather than matched or auto-enrolled: matching a blurred 30 px face is a
-    # coin flip, and enrolling one wastes an unknown-N slot forever.
+    # Enrollment needs a 64 px face with sufficient aligned sharpness.
+    # Queries below either enrollment cutoff use the low-quality cosine threshold.
     min_face_px: 64
     blur_min: 60.0          # variance of Laplacian on the aligned 112x112 crop
     # Enrolment refuses to guess when two faces are comparably prominent.
