@@ -1,0 +1,3 @@
+EdgeFace-S (gamma 0.5) by A. George, C. Ecabert, H. Otroshi Shahreza, K. Kotwal and S. Marcel, Idiap Research Institute. Repository revision ba955538e06a03249ce4f6a3217a1031b44b631f. Inference code uses BSD-3-Clause. The authors license the pretrained checkpoint under CC BY-NC-SA 4.0. The FP32 ONNX conversion of this checkpoint carries the same license. The conversion fixes the input to RGB 1×3×112×112 and uses ONNX opset 17.
+
+[Source and model notice](https://github.com/otroshi/edgeface/tree/ba955538e06a03249ce4f6a3217a1031b44b631f/checkpoints) · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) · [Paper](https://ieeexplore.ieee.org/abstract/document/10388036/)
