@@ -773,7 +773,7 @@ class VideoObjectPerceptionPlugin:
 
             engine_path, vocab = self._resolve_engine()
             log.info(f"[vop] loading engine: {engine_path}")
-            self._model = VisionEngineSession(engine_path)
+            self._model = VisionEngineSession(engine_path, area_downscale=True)
             # The engine's own metadata wins over the bundled vocab.json: it was
             # written by the export that baked the classes into the weights, so
             # it cannot be stale or out of order. vocab.json only covers an

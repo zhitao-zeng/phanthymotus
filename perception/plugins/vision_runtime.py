@@ -66,7 +66,9 @@ class LetterboxMeta:
                 f"orig={self.orig_w}x{self.orig_h})")
 
 
-def letterbox(image: np.ndarray, dst_w: int, dst_h: int) -> tuple[np.ndarray, LetterboxMeta]:
+def letterbox(
+    image: np.ndarray, dst_w: int, dst_h: int, *, area_downscale: bool = False,
+) -> tuple[np.ndarray, LetterboxMeta]:
     """Resize preserving aspect ratio and pad to (dst_h, dst_w). Returns HWC uint8."""
     import cv2
 
@@ -76,7 +78,8 @@ def letterbox(image: np.ndarray, dst_w: int, dst_h: int) -> tuple[np.ndarray, Le
 
     scale = min(dst_w / orig_w, dst_h / orig_h)
     new_w, new_h = max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
-    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    interpolation = cv2.INTER_AREA if area_downscale and scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
 
     canvas = np.full((dst_h, dst_w, image.shape[2]), PAD_VALUE, dtype=np.uint8)
     pad_x = (dst_w - new_w) // 2
@@ -401,10 +404,11 @@ class VisionEngineSession:
     class adds no mutable state of its own beyond the cached input geometry.
     """
 
-    def __init__(self, engine_path, *, device_id: int = 0):
+    def __init__(self, engine_path, *, device_id: int = 0, area_downscale: bool = False):
         from utils.tensorrt_runtime import TensorRTEngine
 
         self._engine = TensorRTEngine(engine_path, device_id=device_id)
+        self._area_downscale = area_downscale
         shape = self._engine.input_shape or self._engine.optimization_shape
         if shape is None or len(shape) != 4:
             raise VisionDecodeError(
@@ -447,7 +451,9 @@ class VisionEngineSession:
         return []
 
     def infer(self, frame: np.ndarray) -> tuple[list, LetterboxMeta]:
-        canvas, meta = letterbox(frame, self._in_w, self._in_h)
+        canvas, meta = letterbox(
+            frame, self._in_w, self._in_h, area_downscale=self._area_downscale,
+        )
         blob = to_blob(canvas, self._engine.input_dtype)
         return self._engine.infer(blob), meta
 
