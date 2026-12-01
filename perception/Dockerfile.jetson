@@ -588,7 +588,11 @@ COPY perception/config/fastdds_large_message.xml /opt/phanthy-motus/config/fastd
 RUN if [ "${JP_VERSION}" != "61" ]; then \
       echo '[build] DepthART TensorRT runtime requires JP_VERSION=61' >&2; exit 1; \
     fi && \
-    python3 /deploy/download_depthart_trt.py
+    if [ -d /deploy/decoder_assets ]; then \
+        python3 /deploy/decoder_k26/install.py --assets /deploy/decoder_assets; \
+    else \
+        python3 /deploy/decoder_k26/install.py; \
+    fi
 
 # ── Thai frontend self-check, on the real interpreter ──────────────────────────
 # Runs the frontend that was just copied in, on the Python this image actually

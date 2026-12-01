@@ -403,11 +403,13 @@ def summarize_depth(depth_m: np.ndarray, scale: str = "metric", bands: int = 3) 
         regions[name] = round(float(np.percentile(chunk[chunk_valid], 5)), 3)
 
     overall = depth_m[valid]
+    nearest = round(float(overall.min()), 3) if overall.size else None
     return {
         "scale": scale,
         "unit": "m" if scale == "metric" else "relative",
         "nearest_by_region": regions,
-        "range": [round(float(overall.min()), 3), round(float(overall.max()), 3)] if overall.size else None,
+        "range": [nearest, round(float(overall.max()), 3)] if overall.size else None,
+        "pred_distance": nearest,
         "valid_fraction": round(float(valid.mean()), 3),
     }
 
@@ -436,6 +438,7 @@ def measure_depth(depth_m: np.ndarray, scale: str = "metric", bands: int = 3) ->
                           if chunk_valid.any() else None)
 
     overall = depth_m[valid]
+    nearest = round(float(overall.min()), 3) if overall.size else None
     stats["average_by_region"] = averages
     stats["nearest"] = stats["range"][0] if stats["range"] else None
     stats["farthest"] = stats["range"][1] if stats["range"] else None

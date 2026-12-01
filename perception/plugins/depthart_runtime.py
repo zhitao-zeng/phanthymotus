@@ -9,8 +9,8 @@ import threading
 import numpy as np
 
 
-ENGINE = Path("/opt/vision-depth/depthart-metric-s-fp16.engine")
-PLUGIN = Path("/opt/vision-depth/libdepthart_selective_scan_trt.so")
+ASSET_ROOT = Path("/opt/vision-depth")
+PLUGIN = ASSET_ROOT / "libdepthart_selective_scan_trt-jp61.so"
 HEIGHT, WIDTH = 480, 864
 MEAN = np.asarray((.485, .456, .406), dtype=np.float32)
 STD = np.asarray((.229, .224, .225), dtype=np.float32)
@@ -51,7 +51,15 @@ def restore_align_corners(depth: np.ndarray, output_hw: tuple[int, int]) -> np.n
 class DepthARTSession:
     """One plugin-registered TensorRT engine behind the existing vision contract."""
 
-    def __init__(self, engine_path: Path = ENGINE, plugin_path: Path = PLUGIN):
+    def __init__(self, engine_path: Path | None = None, plugin_path: Path = PLUGIN):
+        if engine_path is None:
+            # The builder exits before inference starts. A prepared image already
+            # contains a content-checked native plan and skips compilation.
+            import subprocess
+            import sys
+            resolver = Path("/deploy/decoder_k26/engine.py")
+            proc = subprocess.run([sys.executable, str(resolver)], text=True, stdout=subprocess.PIPE, check=True)
+            engine_path = Path(proc.stdout.strip().splitlines()[-1])
         engine_path = Path(engine_path)
         plugin_path = Path(plugin_path)
         if not engine_path.is_file() or not plugin_path.is_file():
