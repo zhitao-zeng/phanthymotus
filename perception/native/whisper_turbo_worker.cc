@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -131,8 +132,14 @@ int main(int argc, char **argv) {
             if (whisper_pcm_to_mel(ctx, x.data(), static_cast<int>(x.size()), 4) != 0)
                 throw std::runtime_error("mel_failed");
             const int acoustic_id = whisper_lang_auto_detect(ctx, 0, 0, language_probs.data());
-            const bool restrict_language = acoustic_id >= 0 &&
+            const bool outside_benchmark = acoustic_id >= 0 &&
                 std::find(language_ids.begin(), language_ids.end(), acoustic_id) == language_ids.end();
+            double benchmark_mass = 0.0;
+            if (outside_benchmark) {
+                benchmark_mass = std::accumulate(language_ids.begin(), language_ids.end(), 0.0,
+                    [&](double sum, int id) { return sum + language_probs[id]; });
+            }
+            const bool restrict_language = outside_benchmark && benchmark_mass > language_probs[acoustic_id];
             int lang_id = acoustic_id;
             if (restrict_language) {
                 lang_id = *std::max_element(language_ids.begin(), language_ids.end(), [&](int left, int right) {
@@ -161,12 +168,14 @@ int main(int argc, char **argv) {
                 {"padded_samples", x.size()}, {"tail_samples", 4800}, {"return_code", code},
                 {"timeout", deadline.expired}, {"lora", adapter >= 0 ? det : ""},
                 {"lid_s", det}};
-            if (restrict_language) {
+            if (outside_benchmark) {
                 Json permitted_probs = Json::object();
                 for (size_t i = 0; i < language_codes.size(); ++i)
                     permitted_probs[language_codes[i]] = language_probs[language_ids[i]];
                 out["lid_original"] = whisper_lang_str(acoustic_id);
                 out["lid_original_probability"] = language_probs[acoustic_id];
+                out["lid_permitted_mass"] = benchmark_mass;
+                out["lid_fallback"] = restrict_language;
                 out["lid_permitted_probabilities"] = std::move(permitted_probs);
             }
             if (code) {
