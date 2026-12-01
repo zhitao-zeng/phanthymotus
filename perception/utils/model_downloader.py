@@ -878,23 +878,25 @@ FACE_MODEL_BUNDLES = {
     "edgeface_mbf": (EDGEFACE_MODEL_BASE, {**FACE_MODEL_FILES, **EDGEFACE_FILES}),
     "face": (FACE_MODEL_BASE, FACE_MODEL_FILES),
 }
+BUNDLED_FACE_MODEL_DIR = "/opt/phanthymotus/face-models/edgeface_mbf"
 
 
 def ensure_face_model(model_dir: str, bundle: str = "face",
                       progress_cb=None) -> dict[str, str]:
-    """Ensure a face detection + recognition ONNX pair is present.
-
-    `bundle` selects which pinned set to fetch, so a second model added to
-    `plugins/face_runtime.FACE_MODELS` brings its own sizes and hashes rather than
-    reusing these. One entry today; the parameter exists so adding the second does not
-    have to touch the call site.
-    """
+    """Resolve a pinned face bundle from the image or a writable model cache."""
     spec = FACE_MODEL_BUNDLES.get(bundle)
     if spec is None:
         raise ValueError(
             f"unknown face model bundle {bundle!r}; this build has "
             f"{sorted(FACE_MODEL_BUNDLES)}")
     base, files = spec
+    if model_dir == BUNDLED_FACE_MODEL_DIR:
+        paths = {name: os.path.join(model_dir, name) for name in files}
+        for name, path in paths.items():
+            _verify_pinned_file(path, files[name])
+        log.info("[model_downloader] %s: verified image bundle at %s", bundle, model_dir)
+        return paths
+
     model_dir = require_models_subpath(model_dir)
     return ensure_verified_bundle(bundle, model_dir, base, files,
                                   progress_cb=progress_cb)

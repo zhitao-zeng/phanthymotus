@@ -33,7 +33,7 @@ import numpy as np
 
 from plugins import scrfd_decode
 from utils.cv2_compat import load_cv2
-from utils.model_downloader import ensure_face_model
+from utils.model_downloader import BUNDLED_FACE_MODEL_DIR, ensure_face_model
 from utils.onnx_provider import ort_providers_for_device, warn_on_parked_cores
 
 # Imported at module scope, not lazily inside FaceAnalyzer, and that placement is
@@ -108,7 +108,7 @@ FACE_MODELS = {
         "description": "SCRFD-500M + EdgeFace-S",
     },
     "edgeface_mbf": {
-        "dir": "/models/face/edgeface_mbf",
+        "dir": BUNDLED_FACE_MODEL_DIR,
         "det": "det_500m.onnx",
         "rec": "edgeface_s_gamma_05.onnx",
         "extra_rec": "w600k_mbf.onnx",

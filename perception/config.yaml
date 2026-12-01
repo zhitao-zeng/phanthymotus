@@ -197,7 +197,7 @@ plugins:
     enabled: true
     # Single-thread CPU ORT. Detector and both normalized embeddings share the same crop.
     model: edgeface_mbf
-    model_dir: /models/face/edgeface_mbf
+    model_dir: /opt/phanthymotus/face-models/edgeface_mbf
     # The only host-mounted writable path in this container is /models (see
     # perception/deploy/service.yml), so the identity database lives under it.
     db_dir: /models/face_db_edgeface_mbf
