@@ -1,6 +1,6 @@
 # DepthART decoder on JP6
 
-The image installs one fixed K26 student graph and the aarch64 SelectiveScan-1 ABI under /opt/vision-depth. The same encoder, image geometry, restoration and per-route minimum serve URL and stream. MoGe is used only during training.
+The image installs one fixed K26 student graph and the aarch64 SelectiveScan-1 ABI under /opt/vision-depth. The same encoder, image geometry, restoration and per-route minimum serve URL and stream. The deployed decoder combines two fine-tuned public RGB-D branches using r01 + (camera - r01) + (rank - r01). The weights and selection protocol are pinned in merge_provenance.json. Deployment uses one graph and one set of weights.
 
 For an offline model install, copy the release models directory to perception/deploy/decoder_assets before the usual image build. A clean Git build can instead reconstruct exactly the same ONNX from the pinned DepthART Metric-S indoor checkpoint and fetch the pinned JP6.1 plugin. The installer checks both size and SHA-256. The camera grid and exporter roundoff reproduce the four frozen camera tensors, including original FP32 arithmetic. The reconstruction uses NumPy and Python's standard library.
 
