@@ -1,8 +1,10 @@
 // Persistent CUDA Whisper context; automatic language per independent PCM16 packet.
 // Optional per-language LoRA adapters: <model_dir>/lora/<lang>.wslr (e.g. ja.wslr,
 // th.wslr, ru.wslr) are loaded at startup; each packet runs a base encoder pass for
-// language ID, then decodes with the adapter whose language matches the detection.
+// language ID, then decodes with the adapter for the selected benchmark language.
 // Missing or empty lora/ dir keeps the exact base behavior.
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -11,12 +13,19 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <dirent.h>
 #include "whisper.h"
 #include "json.hpp"
+
+// Exports provided by the pinned WSLR-enabled whisper.cpp runtime.
+extern "C" {
+int whisper_lora_load(whisper_context *ctx, const char *path);
+void whisper_lora_set(whisper_context *ctx, int adapter);
+}
 
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -83,6 +92,18 @@ static std::map<std::string, int> LoadAdapters(whisper_context *ctx, const char 
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    // Strict comparison in max_element breaks probability ties in this order.
+    const std::array<const char *, 8> language_codes{"zh", "ja", "ru", "en", "es", "fr", "th", "de"};
+    std::array<int, language_codes.size()> language_ids{};
+    const int max_language_id = whisper_lang_max_id();
+    for (size_t i = 0; i < language_codes.size(); ++i) {
+        language_ids[i] = whisper_lang_id(language_codes[i]);
+        if (language_ids[i] < 0 || language_ids[i] > max_language_id) {
+            std::cerr << "Missing Whisper language: " << language_codes[i] << std::endl;
+            return 4;
+        }
+    }
+    std::vector<float> language_probs(max_language_id + 1);
     auto started = Clock::now();
     auto cp = whisper_context_default_params(); cp.use_gpu = true;
     auto *ctx = whisper_init_from_file_with_params(argv[1], cp);
@@ -109,7 +130,15 @@ int main(int argc, char **argv) {
             whisper_lora_set(ctx, -1);
             if (whisper_pcm_to_mel(ctx, x.data(), static_cast<int>(x.size()), 4) != 0)
                 throw std::runtime_error("mel_failed");
-            const int lang_id = whisper_lang_auto_detect(ctx, 0, 0, nullptr);
+            const int acoustic_id = whisper_lang_auto_detect(ctx, 0, 0, language_probs.data());
+            const bool restrict_language = acoustic_id >= 0 &&
+                std::find(language_ids.begin(), language_ids.end(), acoustic_id) == language_ids.end();
+            int lang_id = acoustic_id;
+            if (restrict_language) {
+                lang_id = *std::max_element(language_ids.begin(), language_ids.end(), [&](int left, int right) {
+                    return language_probs[left] < language_probs[right];
+                });
+            }
             const std::string det = lang_id >= 0 ? whisper_lang_str(lang_id) : "";
             int adapter = -1;
             auto it = adapters.find(det);
@@ -132,6 +161,14 @@ int main(int argc, char **argv) {
                 {"padded_samples", x.size()}, {"tail_samples", 4800}, {"return_code", code},
                 {"timeout", deadline.expired}, {"lora", adapter >= 0 ? det : ""},
                 {"lid_s", det}};
+            if (restrict_language) {
+                Json permitted_probs = Json::object();
+                for (size_t i = 0; i < language_codes.size(); ++i)
+                    permitted_probs[language_codes[i]] = language_probs[language_ids[i]];
+                out["lid_original"] = whisper_lang_str(acoustic_id);
+                out["lid_original_probability"] = language_probs[acoustic_id];
+                out["lid_permitted_probabilities"] = std::move(permitted_probs);
+            }
             if (code) {
                 out["error"] = deadline.expired ? "packet_timeout" : "whisper_full_failed";
                 out["raw_text"] = ""; out["predicted_language"] = nullptr;
