@@ -23,6 +23,7 @@ from pathlib import Path
 from plugins.asr_numeric import NumericOutputNormalizer
 from plugins.numeric_dictation import normalize_long_numeric_dictation
 from plugins.whisper_pcm_gate import is_stationary_noise
+from plugins.whisper_text_repeats import collapse_script_repeat
 
 log = logging.getLogger(__name__)
 
@@ -161,8 +162,9 @@ class WhisperTurboAdapter:
             detected = ""
         self.last_language = detected or None
         self.last_language_probability = None
-        text = str(reply.get("raw_text") or "").strip()
-        return self._render(text, detected), detected
+        raw_text = str(reply.get("raw_text") or "").strip()
+        text = self._render(raw_text, detected)
+        return collapse_script_repeat(text), detected
 
     def transcribe(self, wav_bytes: bytes, language: str = "auto") -> str:
         return self._transcribe(wav_bytes, language)[0]
