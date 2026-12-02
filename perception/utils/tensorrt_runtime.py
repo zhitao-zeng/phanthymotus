@@ -25,6 +25,8 @@ import ctypes.util
 import json
 import logging
 import math
+import mmap
+import os
 import threading
 from pathlib import Path
 
@@ -217,6 +219,38 @@ def _make_logger(trt):
     return _FilteredLogger()
 
 
+def _parse_engine_header(serialized: bytes | memoryview) -> tuple[dict, bytes | memoryview]:
+    if len(serialized) < 8:
+        return {}, serialized
+    metadata_size = int.from_bytes(serialized[:4], "little", signed=True)
+    if metadata_size <= 0 or metadata_size > min(len(serialized) - 4, 1 << 20):
+        return {}, serialized
+    try:
+        header_bytes = (
+            bytes(serialized[4 : 4 + metadata_size])
+            if isinstance(serialized, memoryview)
+            else serialized[4 : 4 + metadata_size]
+        )
+        metadata = json.loads(header_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}, serialized
+    if not isinstance(metadata, dict) or "task" not in metadata:
+        return {}, serialized
+    return metadata, serialized[4 + metadata_size :]
+
+
+def _drop_file_page_cache(fd: int) -> None:
+    """Advise the kernel to drop clean page-cache pages for a loaded engine."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if not callable(fadvise) or dontneed is None:
+        return
+    try:
+        fadvise(fd, 0, 0, dontneed)
+    except OSError:
+        pass
+
+
 def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
     """Read a serialized engine, stripping an optional JSON metadata header.
 
@@ -227,18 +261,51 @@ def read_engine_file(path: str | Path) -> tuple[dict, bytes]:
         serialized = Path(path).read_bytes()
     except OSError as error:
         raise TensorRTError(f"TensorRT engine could not be read: {path}") from error
-    if len(serialized) < 8:
-        return {}, serialized
-    metadata_size = int.from_bytes(serialized[:4], "little", signed=True)
-    if metadata_size <= 0 or metadata_size > min(len(serialized) - 4, 1 << 20):
-        return {}, serialized
+    metadata, payload = _parse_engine_header(serialized)
+    return metadata, bytes(payload) if isinstance(payload, memoryview) else payload
+
+
+@contextlib.contextmanager
+def _open_engine_buffer(path: str | Path):
+    """Map an engine file read-only for zero-copy deserialization, then drop cache.
+
+    Avoids allocating a second full anonymous copy of the engine in RAM while
+    multiple containers deserialize engines concurrently on an 8 GB Jetson.
+    """
     try:
-        metadata = json.loads(serialized[4 : 4 + metadata_size].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {}, serialized
-    if not isinstance(metadata, dict) or "task" not in metadata:
-        return {}, serialized
-    return metadata, serialized[4 + metadata_size :]
+        file_obj = open(path, "rb")
+    except OSError as error:
+        raise TensorRTError(f"TensorRT engine could not be read: {path}") from error
+    with file_obj:
+        fd = file_obj.fileno()
+        try:
+            size = os.fstat(fd).st_size
+        except OSError as error:
+            raise TensorRTError(f"TensorRT engine could not be read: {path}") from error
+        if size <= 0:
+            yield {}, b""
+            return
+        try:
+            mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+        except (OSError, ValueError):
+            # Fallback for non-mmapable streams/files.
+            try:
+                raw = file_obj.read()
+            except OSError as error:
+                raise TensorRTError(f"TensorRT engine could not be read: {path}") from error
+            yield _parse_engine_header(raw)
+            return
+        view = memoryview(mm)
+        payload = None
+        try:
+            metadata, payload = _parse_engine_header(view)
+            yield metadata, payload
+        finally:
+            if payload is not None and payload is not view and isinstance(payload, memoryview):
+                payload.release()
+            view.release()
+            mm.close()
+            _drop_file_page_cache(fd)
 
 
 # ── CUDA runtime ─────────────────────────────────────────────────────────────
@@ -400,7 +467,7 @@ class TensorRTEngine:
         self._active_profile = 0
         self._active_shape: tuple[int, ...] | None = None
 
-        self.metadata, serialized = read_engine_file(self.path)
+        self.metadata = {}
         try:
             self._cuda = CudaRuntime(device_id)
             # Kept on the instance, not passed inline: TensorRT holds a bare
@@ -408,8 +475,9 @@ class TensorRTEngine:
             # segfaults the process at a random later inference.
             self._logger = _make_logger(trt)
             self._runtime = trt.Runtime(self._logger)
-            self._engine = self._runtime.deserialize_cuda_engine(serialized)
-            del serialized
+            with _open_engine_buffer(self.path) as (metadata, serialized):
+                self.metadata = metadata
+                self._engine = self._runtime.deserialize_cuda_engine(serialized)
             if self._engine is None:
                 # Overwhelmingly this is a version mismatch: an engine plan is
                 # tied to the exact TensorRT that built it, and the reason it

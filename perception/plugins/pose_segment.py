@@ -155,19 +155,27 @@ class SegmentBuffer:
         for record in frames:
             self._by_time.pop(record[0], None)
 
-    def next_wait_s(self, now, preview_s=None, previewed_last_t=None):
-        """Return seconds until the active segment reaches preview or quiet confirm."""
+    def next_wait_s(self, now, preview_s=None, previewed_last_t=None,
+                    publish_s=0.0, attempted_last_t=None):
+        """Return seconds until the next event for an active segment."""
         with self._lock:
             if self._ready:
                 return 0.0
             if not self._frames:
                 return None
             last_t = self._frames[-1][0]
-            target_s = self.quiet_s
+            target_s = (publish_s if 0.0 < publish_s < self.quiet_s
+                        and last_t != attempted_last_t else self.quiet_s)
             if (preview_s is not None and 0.0 < float(preview_s) < self.quiet_s
                     and (previewed_last_t is None or last_t != float(previewed_last_t))):
                 target_s = float(preview_s)
             return max(0.0, last_t + target_s - float(now))
+
+    def is_active_quiet(self, last_t, now, quiet_s):
+        """A preview can be published only while its receive window is current."""
+        with self._lock:
+            return (not self._ready and bool(self._frames)
+                    and self._frames[-1][0] == last_t and now - last_t >= quiet_s)
 
     def snapshot_if_quiet(self, now, quiet_s):
         """Read a provisional segment without closing it on a brief pause."""
