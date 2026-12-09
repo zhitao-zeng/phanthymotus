@@ -39,8 +39,8 @@ from plugins import asr  # noqa: E402
 from utils import model_downloader  # noqa: E402
 
 VALID_DTYPES = {"int8", "fp32", "fp16"}
-# CUDA whisper.cpp worker: GGML weights, no ONNX dtype, and no CPU fallback.
-GPU_WORKER_MODELS = {"whisper-turbo-q5"}
+# CUDA GGML workers: GGML weights, no ONNX dtype, and no CPU fallback.
+GPU_WORKER_MODELS = {"whisper-turbo-q5", "funasr-mlt-nano-ggml"}
 
 
 def _device_specs():
@@ -97,7 +97,7 @@ def test_download_keys_resolve():
     """A gpu entry must name a pinned bundle; a cpu entry a legacy archive."""
     for model, device, spec in _device_specs():
         if spec.get("image_owned"):
-            assert model in ("icefall-multilingual", "whisper-turbo-q5"), \
+            assert model in ("icefall-multilingual", "whisper-turbo-q5", "funasr-mlt-nano-ggml"), \
                 f"{model}/{device} is image_owned but not an expected image release"
             continue
         key = spec["download"]
