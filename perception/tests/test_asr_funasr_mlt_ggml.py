@@ -68,8 +68,9 @@ def _fake_worker(path: Path, text: str = "hello world", log_path: Path | None = 
         # Thai Unicode digits -> ASCII digits
         ("หมายเลข ๐๘๑๒๓๔๕๖๗๘", "หมายเลข 0812345678"),
         ("๐๙๘๗๖๕๔๓๒๑", "0987654321"),
-        # Thai spoken digit sequences (contiguous >=5 digits)
+        # Thai spoken digit sequences (contiguous >=5 digits, with or without spaces)
         ("รหัสยืนยัน ศูนย์ แปด หนึ่ง สอง สาม สี่ ห้า หก", "รหัสยืนยัน 08123456"),
+        ("หมายเลขหนึ่งศูนย์สองสามสามสี่ห้า", "หมายเลข1023345"),
         # Thai standalone noisy spoken digit dictation (>=5 digits & >=60% tokens)
         ("หนึ่ง ไส้ แปด สอง ซูม สาม สี่ ห้า หก", "1823456"),
         # Inline English multi-scale large cardinals (order numbers)

@@ -58,7 +58,7 @@ _TH_DIGITS = {
 _ZH_DIGITS = dict(zip("零〇○一二三四五六七八九幺", "0001234567891"))
 
 _TH_ATOM = "(?:" + "|".join(sorted(_TH_DIGITS.keys(), key=len, reverse=True)) + ")"
-_TH_DIGIT_RUN_RE = re.compile(r"(" + _TH_ATOM + r"(?:[\s,]+" + _TH_ATOM + r"){4,})")
+_TH_DIGIT_RUN_RE = re.compile(r"(" + _TH_ATOM + r"(?:[\s,]*" + _TH_ATOM + r"){4,})")
 _EN_LARGE_SCALE_RE = re.compile(
     r"\b((?:\d{1,3}(?:,\d{3})*|\d+)\s+(?:trillion|billion|million|thousand)"
     r"(?:[\s,]+(?:\d{1,3}(?:,\d{3})*|\d+)\s+(?:trillion|billion|million|thousand))+"
