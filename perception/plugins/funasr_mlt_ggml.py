@@ -324,9 +324,16 @@ class FunAsrMltGgmlAdapter:
         env = dict(os.environ)
         env["CUDA_MODULE_LOADING"] = "LAZY"
         preload = [item for item in env.get("LD_PRELOAD", "").split() if item]
-        libcuda = ctypes.util.find_library("cuda")
-        if libcuda and libcuda not in preload:
-            preload.append(libcuda)
+        cuda_lib_dir = self._worker.resolve().parent.parent / "cuda-11.8" / "lib"
+        bundled_driver = cuda_lib_dir / "libcuda.so.1"
+        if bundled_driver.is_file():
+            inherited_lib_path = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(cuda_lib_dir), inherited_lib_path)))
+            preload = [str(bundled_driver)] + [item for item in preload if not Path(item).name.startswith("libcuda.so")]
+        else:
+            libcuda = ctypes.util.find_library("cuda")
+            if libcuda and libcuda not in preload:
+                preload.append(libcuda)
         if preload:
             env["LD_PRELOAD"] = " ".join(preload)
         cmd = [

@@ -14,6 +14,14 @@ DEFAULT_BASE = (
     "http://172.28.4.81:34567/zengzhitao/embodied-ai/"
     "funasr-mlt-nano-ggml-jp61-q8-20261210"
 )
+JP511_CUDA_LIBRARIES = (
+    "libcuda.so.1",
+    "libcudart.so.11.0",
+    "libcublas.so.11",
+    "libcublasLt.so.11",
+    "libnvidia-nvvm.so.4",
+    "libnvidia-ptxjitcompiler.so.1",
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -103,6 +111,21 @@ def main() -> int:
     model_rel = model_rels[0]
 
     destination = Path(args.destination)
+    if args.jp == "511":
+        # Only the ASR worker uses these libraries. Other plugins keep the image runtime.
+        cuda_paths = [f"jp511/lib/{name}" for name in JP511_CUDA_LIBRARIES]
+        missing = [path for path in cuda_paths if path not in files]
+        if missing:
+            raise RuntimeError("release is missing JetPack 5 CUDA files: " + ", ".join(missing))
+        for path in cuda_paths:
+            item = files[path]
+            fetch(
+                base + "/" + urllib.parse.quote(path),
+                destination / "cuda-11.8" / "lib" / Path(path).name,
+                size=item["size"],
+                sha256=item["sha256"],
+            )
+
     worker_target = destination / "bin" / "funasr_mlt_worker"
     w_item = files[worker_rel]
     print(f"[funasr-mlt] {worker_rel} -> {worker_target}", flush=True)

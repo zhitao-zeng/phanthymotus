@@ -21,6 +21,7 @@ from plugins.funasr_mlt_ggml import (  # noqa: E402
     is_silent_pcm16,
     normalize_funasr_numeric,
 )
+from plugins import funasr_mlt_ggml  # noqa: E402
 
 
 def _tone_wav_bytes(amplitude: int = 4000, seconds: float = 0.2) -> bytes:
@@ -154,6 +155,38 @@ def test_adapter_passes_vocabulary_and_normalizes_output(tmp_path, monkeypatch):
     assert aligned is None
     req = json.loads(calls.read_text().strip())
     assert req["vocabulary"] == ["Whisper", "BERT"]
+
+
+@pytest.mark.parametrize("private_cuda", [False, True])
+def test_worker_cuda_preload_is_process_local(tmp_path, monkeypatch, private_cuda):
+    worker = tmp_path / "bin" / "funasr_mlt_worker"
+    worker.parent.mkdir()
+    worker.touch()
+    (tmp_path / "model.gguf").touch()
+    driver = tmp_path / "cuda-11.8" / "lib" / "libcuda.so.1"
+    if private_cuda:
+        driver.parent.mkdir(parents=True)
+        driver.touch()
+    monkeypatch.setenv("FUNASR_MLT_WORKER", str(worker))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/system/lib")
+    monkeypatch.setenv("LD_PRELOAD", "libgomp.so.1 libcuda.so.1")
+    monkeypatch.setattr(funasr_mlt_ggml.ctypes.util, "find_library", lambda _: "libcuda.so.1")
+    child_env = {}
+
+    def capture_popen(*args, env, **kwargs):
+        child_env.update(env)
+
+    monkeypatch.setattr(funasr_mlt_ggml.subprocess, "Popen", capture_popen)
+    adapter = FunAsrMltGgmlAdapter(str(tmp_path))
+    monkeypatch.setattr(adapter, "_read", lambda _: {"ready": True, "gpu": True})
+    adapter._start()
+    assert child_env["CUDA_MODULE_LOADING"] == "LAZY"
+    if private_cuda:
+        assert child_env["LD_LIBRARY_PATH"] == f"{driver.parent}:/system/lib"
+        assert child_env["LD_PRELOAD"] == f"{driver} libgomp.so.1"
+    else:
+        assert child_env["LD_LIBRARY_PATH"] == "/system/lib"
+        assert child_env["LD_PRELOAD"] == "libgomp.so.1 libcuda.so.1"
 
 
 def test_script_language_estimation():

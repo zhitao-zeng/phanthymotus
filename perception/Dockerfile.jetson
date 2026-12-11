@@ -702,11 +702,19 @@ ENV LD_LIBRARY_PATH="/opt/whisper-turbo/lib:${LD_LIBRARY_PATH}"
 ARG FUNASR_MLT_GGML=1
 ARG FUNASR_MLT_BASE_URL=http://172.28.4.81:34567/zengzhitao/embodied-ai/funasr-mlt-nano-ggml-jp61-q8-20261210
 ARG FUNASR_MLT_MANIFEST_SHA256=ec6ad93d72a634b3e6afd7582220e08901910e8fe90421f0a8d6467e54121a4b
+ARG FUNASR_MLT_JP511_BASE_URL=http://172.28.4.81:34567/zengzhitao/embodied-ai/funasr-mlt-nano-ggml-jp511-q8-20261211-r01
+ARG FUNASR_MLT_JP511_MANIFEST_SHA256=c7534eae37a02290d977ea962c970156d8658f7903d585b789b279b94eaa2307
 COPY perception/utils/install_funasr_mlt.py /tmp/install_funasr_mlt.py
 RUN if [ "${FUNASR_MLT_GGML}" = "1" ]; then \
+      release_base="${FUNASR_MLT_BASE_URL}"; \
+      release_sha="${FUNASR_MLT_MANIFEST_SHA256}"; \
+      if [ "${JP_VERSION}" = "511" ]; then \
+        release_base="${FUNASR_MLT_JP511_BASE_URL}"; \
+        release_sha="${FUNASR_MLT_JP511_MANIFEST_SHA256}"; \
+      fi; \
       python3 /tmp/install_funasr_mlt.py \
-        --base-url "${FUNASR_MLT_BASE_URL}" \
-        --manifest-sha256 "${FUNASR_MLT_MANIFEST_SHA256}" \
+        --base-url "${release_base}" \
+        --manifest-sha256 "${release_sha}" \
         --jp "${JP_VERSION}" && \
       chmod +x /opt/funasr-mlt/bin/funasr_mlt_worker && \
       python3 -c "import yaml; p='/work/config.yaml'; cfg=yaml.safe_load(open(p)); [v.update(enabled=(k=='asr')) for k,v in cfg['plugins'].items() if isinstance(v,dict)]; a=cfg['plugins']['asr']; a.update(asr_model='funasr-mlt-nano-ggml', model_dir='/opt/asr-models/funasr-mlt', device='gpu', num_threads=2, language='auto', warmup=False, save_vad_segments=False); a['vad'].update(silence_ms=700, pre_roll_ms=250); a['kws']['trigger_mode']='vad'; yaml.safe_dump(cfg, open(p,'w'), allow_unicode=True, sort_keys=False)"; \
