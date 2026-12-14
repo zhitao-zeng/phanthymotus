@@ -1709,8 +1709,8 @@ class _ASRNode(Node):
 
     def start(self) -> dict:
         with self._lifecycle_lock:
-            # "starting" counts as taken: _start_inner blocks up to 15s waiting
-            # for the first audio chunk, and a second start slipping in during
+            # "starting" counts as taken: _start_inner waits up to 5s for the
+            # worker thread to initialize, and a second start slipping in during
             # that window would build a second subscription and a second VAD
             # process on this same node.
             if self.state in ("running", "starting"):
@@ -1740,14 +1740,11 @@ class _ASRNode(Node):
         log.info(f"[asr] subscribing to topic={self._input_topic}, publishing to={self._output_topic}")
         self._first_chunk_event = threading.Event()
         self._worker_ready = threading.Event()
-        self._sub = self.create_subscription(AudioChunk, self._input_topic, self._audio_cb, _LOW_LAT_QOS)
-        if self._direction_topic:
-            self._direction_sub = self.create_subscription(
-                String, self._direction_topic, self._direction_cb, _LOW_LAT_QOS)
         # A fresh event, not .clear(): the previous worker thread and _audio_cb
         # closures still hold a reference to the old one.
         self._stop_event = threading.Event()
-        # Start VAD in a child process
+        # Start VAD in a child process before subscribing so immediate audio
+        # chunks land in _pcm_queue without being dropped.
         # Fresh VAD children must not retain a resident ASR model after restart.
         context = multiprocessing.get_context("spawn")
         self._pcm_queue = context.Queue(maxsize=1000)
@@ -1767,29 +1764,30 @@ class _ASRNode(Node):
         # Transcription worker thread (reads from utterance_queue)
         self._worker_thread = threading.Thread(target=self._worker, daemon=True)
         self._worker_thread.start()
+        self._sub = self.create_subscription(AudioChunk, self._input_topic, self._audio_cb, _LOW_LAT_QOS)
+        if self._direction_topic:
+            self._direction_sub = self.create_subscription(
+                String, self._direction_topic, self._direction_cb, _LOW_LAT_QOS)
         self.state = "starting"
-        log.info("[asr] waiting for first audio chunk...")
-        # Block until first audio chunk arrives or stop() cancels (timeout to avoid infinite hang)
-        got_chunk = self._first_chunk_event.wait(timeout=10)
+        # Wait for worker to finish initialization (IPA precompute etc.) without
+        # blocking on the first audio chunk — callers such as benchmark/MCP
+        # clients only publish audio after start() returns.
+        self._worker_ready.wait(timeout=5)
         if self._stop_event.is_set():
             self.state = "idle"
             return {"state": "idle"}
-        if not got_chunk:
-            log.warning("[asr] timeout waiting for first audio chunk (10s), starting anyway")
-        # Wait for worker to finish initialization (IPA precompute etc.)
-        self._worker_ready.wait(timeout=5)
         if self.state == "error":
             return {"state": "error", "message": "ASR worker failed to initialize (check logs)"}
         self.state = "running"
-        log.info("[asr] started, receiving audio data")
+        log.info("[asr] started (ready to receive audio without blocking on first chunk)")
         return self._status_dict()
 
     def request_stop(self) -> None:
         """Signal cancellation without blocking. Safe from any thread, idempotent.
 
         stop() must call this *before* taking _lifecycle_lock: _start_inner holds
-        that lock for up to 15s waiting on the first audio chunk, and it can only
-        honour a cancellation if _stop_event is already set by the time its wait
+        that lock while waiting for worker init, and it can only honour a
+        cancellation if _stop_event is already set by the time its wait
         returns. Blocking on the lock first would let start() sail through to
         "running" and leave a pipeline nobody asked for.
         """
