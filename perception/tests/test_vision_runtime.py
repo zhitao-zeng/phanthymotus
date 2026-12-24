@@ -600,3 +600,27 @@ def test_the_real_pose_engine_geometry_decodes():
     # The other 299 rows are all-zero: score 0 is below any usable threshold,
     # so a fixed-row head does not report 299 phantom people.
     assert len(boxes) == 1
+
+
+def test_vision_engine_session_closes_engine_when_post_init_shape_validation_fails(monkeypatch):
+    """S4: If TensorRTEngine succeeds and post-init shape validation fails,
+    VisionEngineSession.__init__ must immediately close the created engine."""
+    import utils.tensorrt_runtime as trt_rt
+    from plugins.vision_runtime import VisionDecodeError, VisionEngineSession
+
+    closed = []
+
+    class _BadShapeEngine:
+        def __init__(self, path, device_id=0):
+            self.input_shape = (1, 10)  # invalid (not 4-D NCHW)
+            self.optimization_shape = None
+            self.input_dtype = np.float32
+            self.output_names = []
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(trt_rt, "TensorRTEngine", _BadShapeEngine)
+    with pytest.raises(VisionDecodeError, match="NCHW"):
+        VisionEngineSession("/fake/bad_shape.engine")
+    assert closed == [True]

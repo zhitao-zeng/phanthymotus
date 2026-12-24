@@ -1540,35 +1540,61 @@ def test_cv2_set_num_threads_defaults_to_1_and_respects_env_override_threadsafe(
 def test_bg_start_retries_transient_download_errors_keeps_loading_and_cleans_temps(
     tmp_path, monkeypatch
 ):
-    """Transient ONNX/vocab download failures on attempts 1-2 clean dirty temp
-    files, keep state='loading' (never 'error'), and converge to 'running'."""
+    """Transient ONNX/vocab download failures on attempts 1-2 via real
+    model_downloader clean their own per-attempt temp files (never deleting
+    unrelated .part files), keep state='loading' (never 'error'), and converge
+    to 'running'."""
+    import hashlib
+    import io
     import os
     from utils import model_downloader as md
 
     cache_dir = tmp_path / "shm_retry_dl"
     local_dir = tmp_path / "models_retry_dl"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    # Unrelated worker temp file that must NEVER be deleted (S3).
+    unrelated_part = local_dir / "other.part"
+    unrelated_part.write_bytes(b"other-worker-in-progress")
+
     state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
     monkeypatch.setenv("VOP_MODEL_DIR", str(local_dir))
     monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "4")
     monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0.02")
 
-    orig_ensure = md.ensure_vop_model
+    # Restore real ensure_vop_model so real _fetch_pinned_file creates and cleans
+    # its own unique per-attempt temp file without internal sleep(3) (S1).
+    onnx_bytes = b"fake-e864-onnx-for-shm-tests"
+    vocab_bytes = json.dumps(["person", "chair"]).encode("utf-8")
+    real_ensure = md._ensure_vision_bundle
+
+    def _real_ensure_vop(model_dir, family=None, progress_cb=None, *, max_attempts=3):
+        return real_ensure(
+            "vop", md.VOP_MODEL_BUNDLES, model_dir, family,
+            progress_cb=progress_cb, max_attempts=max_attempts,
+        )
+
+    monkeypatch.setattr(md, "ensure_vop_model", _real_ensure_vop)
     dl_attempts = 0
     observed_states = []
 
-    def _flaky_ensure(model_dir, family=None, progress_cb=None):
-        nonlocal dl_attempts
-        dl_attempts += 1
-        os.makedirs(model_dir, exist_ok=True)
-        if dl_attempts <= 2:
-            # Leave dirty temp + corrupt partial file to verify cleanup before retry.
-            (tmp_path / "models_retry_dl" / f"detector.onnx.tmp.123.{dl_attempts}").write_bytes(b"part")
-            (tmp_path / "models_retry_dl" / "detector.onnx").write_bytes(b"corrupt-partial")
-            observed_states.append(plugin.dispatch("vop", {"action": "info"})["state"])
-            raise OSError(f"transient network reset #{dl_attempts}")
-        return orig_ensure(model_dir, family=family, progress_cb=progress_cb)
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
 
-    monkeypatch.setattr(md, "ensure_vop_model", _flaky_ensure)
+        def __exit__(self, *_):
+            return False
+
+    def _flaky_open_url(url, *, timeout=120):
+        nonlocal dl_attempts
+        if str(url).endswith("detector.onnx"):
+            dl_attempts += 1
+            if dl_attempts <= 2:
+                observed_states.append(plugin.dispatch("vop", {"action": "info"})["state"])
+                raise OSError(f"transient network reset #{dl_attempts}")
+            return _Resp(onnx_bytes)
+        return _Resp(vocab_bytes)
+
+    monkeypatch.setattr(md, "_open_url", _flaky_open_url)
     import plugins.vision_runtime as vr
     monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
 
@@ -1586,6 +1612,7 @@ def test_bg_start_retries_transient_download_errors_keeps_loading_and_cleans_tem
     assert observed_states == ["loading", "loading"]
     assert plugin._model_load_error is None
     assert not [f for f in os.listdir(local_dir) if ".tmp." in f or f.endswith(".onnx")]
+    assert unrelated_part.read_bytes() == b"other-worker-in-progress"
     plugin.dispatch("vop", {"action": "stop"})
 
 
@@ -1782,7 +1809,9 @@ def test_leader_failure_cleans_dirty_artifacts_and_relays_lock_to_follower(
             plugin_b._loader_id,
         }
         assert not [f for f in os.listdir(shm_dir) if ".tmp." in f]
-        assert not os.path.exists(os.path.join(dir_a, "detector.onnx"))
+        # Container A did not delete detector.onnx on a mere cache hit (S3),
+        # and container B cleaned it after verified build when unused.
+        assert not [f for f in os.listdir(dir_a) if ".tmp." in f]
     finally:
         shutil.rmtree(shm_dir, ignore_errors=True)
 
@@ -2007,6 +2036,10 @@ def test_ten_way_concurrent_lock_relay_stress_with_injected_failures(
         inject_lock = threading.Lock()
         dl_failed_once = {"done": False}
         deser_failed_once = {"done": False}
+        stress_models = tmp_path / "models_stress10"
+        stress_models.mkdir(parents=True, exist_ok=True)
+        # Unrelated sibling .part file must survive stress run intact (S3).
+        (stress_models / "other.part").write_bytes(b"sibling-active")
 
         def _flaky_leader_dl(model_dir, family=None, progress_cb=None):
             with inject_lock:
@@ -2014,9 +2047,6 @@ def test_ten_way_concurrent_lock_relay_stress_with_injected_failures(
                 if should_fail:
                     dl_failed_once["done"] = True
             if should_fail:
-                os.makedirs(model_dir, exist_ok=True)
-                with open(os.path.join(model_dir, "detector.onnx.tmp.inject"), "wb") as f:
-                    f.write(b"partial-leader-dl")
                 raise OSError("injected leader download hiccup")
             return orig_ensure(model_dir, family=family, progress_cb=progress_cb)
 
@@ -2072,7 +2102,8 @@ def test_ten_way_concurrent_lock_relay_stress_with_injected_failures(
         assert not os.path.exists(vop_plugin.VideoObjectPerceptionPlugin._loaders_path_for(engine_path))
         assert os.path.isfile(os.path.join(shm_dir, "build.lock"))
         assert not [f for f in os.listdir(shm_dir) if ".tmp." in f]
-        assert not [f for f in os.listdir(tmp_path / "models_stress10") if ".tmp." in f]
+        assert not [f for f in os.listdir(stress_models) if ".tmp." in f]
+        assert (stress_models / "other.part").read_bytes() == b"sibling-active"
     finally:
         shutil.rmtree(shm_dir, ignore_errors=True)
 
@@ -2110,6 +2141,7 @@ def test_prebuilt_engine_retries_download_corrupt_and_deserialize_with_zero_dev_
     lock_dir = tmp_path / "prebuilt_retry_locks"
     monkeypatch.setattr(md, "VOP_MODEL_BUNDLES", fake_bundles)
     monkeypatch.setattr(md, "select_bundle_family", lambda bundles, family=None: "jp511")
+    monkeypatch.setattr(md, "require_models_subpath", lambda path: str(path))
     monkeypatch.setenv("VOP_MODEL_DIR", str(model_dir))
     monkeypatch.setenv("VOP_TRT_LOAD_LOCK_DIR", str(lock_dir))
     monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "5")
@@ -2134,9 +2166,7 @@ def test_prebuilt_engine_retries_download_corrupt_and_deserialize_with_zero_dev_
         voc_p = os.path.join(mdir, "vocab.json")
         eng_existed_before_call[dl_calls] = os.path.isfile(eng_p)
         if dl_calls == 1:
-            # Attempt 1: transient download failure leaving dirty temp file
-            with open(f"{eng_p}.tmp.123", "wb") as f:
-                f.write(b"partial-prebuilt")
+            # Attempt 1: transient download failure (downloader owns its own temp file).
             raise OSError("transient prebuilt download failure")
         if dl_calls == 2:
             # Attempt 2: corrupt engine bytes (SHA256 mismatch) -> must be purged on deserialize failure
@@ -2182,3 +2212,783 @@ def test_prebuilt_engine_retries_download_corrupt_and_deserialize_with_zero_dev_
     lock_file = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(prov["engine_path"])
     assert not lock_file.startswith("/dev/shm")
     assert os.path.isfile(lock_file)
+
+
+# ── Follow-up review hardening tests (S1-S5, M1-M5) ──────────────────────────
+
+def test_s1_real_downloader_never_sleeps_under_lock_and_lock_nb_succeeds_during_backoff(
+    tmp_path, monkeypatch
+):
+    """S1: Lock-held VOP downloads pass max_attempts=1 to real model_downloader
+    so inner time.sleep(3) NEVER runs under build.lock or bundle lock, and a
+    concurrent peer can LOCK_NB acquire both build.lock and .vop_jp61.lock
+    during VOP's outer backoff."""
+    import fcntl
+    import io
+    import os
+    from utils import model_downloader as md
+
+    cache_dir = tmp_path / "s1_cache"
+    local_dir = tmp_path / "s1_models"
+    state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(local_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0.25")
+
+    onnx_bytes = b"fake-e864-onnx-for-shm-tests"
+    vocab_bytes = json.dumps(["person", "chair"]).encode("utf-8")
+
+    # Use real ensure_vop_model -> ensure_verified_bundle -> _fetch_pinned_file!
+    monkeypatch.setattr(
+        md,
+        "ensure_vop_model",
+        lambda model_dir, family=None, progress_cb=None, *, max_attempts=3: md._ensure_vision_bundle(
+            "vop", md.VOP_MODEL_BUNDLES, model_dir, family,
+            progress_cb=progress_cb, max_attempts=max_attempts,
+        ),
+    )
+    # Fail loudly if model_downloader ever attempts its internal sleep(3)!
+    monkeypatch.setattr(
+        md.time,
+        "sleep",
+        lambda s: (_ for _ in ()).throw(AssertionError(f"inner downloader slept {s}s under lock!")),
+    )
+
+    entered_backoff = threading.Event()
+    peer_probe_done = threading.Event()
+    orig_wait = vop_plugin.VideoObjectPerceptionPlugin._wait_retry_backoff
+
+    def _probing_wait(delay_s, cancel_ev):
+        entered_backoff.set()
+        assert peer_probe_done.wait(timeout=5.0)
+        return orig_wait(0.0, cancel_ev)
+
+    monkeypatch.setattr(
+        vop_plugin.VideoObjectPerceptionPlugin, "_wait_retry_backoff", staticmethod(_probing_wait)
+    )
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    onnx_open_calls = 0
+
+    def _flaky_open(url, *, timeout=120):
+        nonlocal onnx_open_calls
+        if str(url).endswith("detector.onnx"):
+            onnx_open_calls += 1
+            if onnx_open_calls == 1:
+                raise OSError("single-attempt network hiccup")
+            return _Resp(onnx_bytes)
+        return _Resp(vocab_bytes)
+
+    monkeypatch.setattr(md, "_open_url", _flaky_open)
+
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    holder_err = []
+    holder_res = []
+
+    def _runner():
+        try:
+            holder_res.append(plugin._load_engine_session(fake_session_cls))
+        except Exception as exc:
+            holder_err.append(exc)
+
+    t = threading.Thread(target=_runner)
+    t.start()
+    assert entered_backoff.wait(timeout=5.0)
+
+    # While VOP is in outer backoff, BOTH build.lock and .vop_jp61.lock MUST be free!
+    for lock_path in (
+        os.path.join(str(cache_dir), "build.lock"),
+        os.path.join(str(local_dir), ".vop_jp61.lock"),
+    ):
+        with open(lock_path, "a+b") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    peer_probe_done.set()
+
+    t.join(timeout=10.0)
+    assert not holder_err, f"unexpected error: {holder_err}"
+    assert len(holder_res) == 1
+    assert onnx_open_calls == 2  # exactly 1 attempt per outer retry (never 3!)
+    assert state["builds"] == 1
+
+
+def test_s2_rejected_vop_model_dir_fails_fast_and_never_touches_existing_files(
+    tmp_path, monkeypatch
+):
+    """S2: A VOP_MODEL_DIR outside /models is rejected before any retry or
+    cleanup, leaving existing files (e.g. vocab.json) untouched."""
+    from utils import model_downloader as md
+
+    outside_dir = tmp_path / "outside_models"
+    outside_dir.mkdir()
+    existing_vocab = outside_dir / "vocab.json"
+    existing_vocab.write_text('["keep_me"]', encoding="utf-8")
+
+    # Test both prebuilt (jp511) and ONNX (jp61) bundle families!
+    for family, files in (
+        ("jp511", {"yoloe-26s-seg.engine": {"size": 10, "sha256": "a" * 64},
+                   "vocab.json": {"size": 99, "sha256": "b" * 64}}),
+        ("jp61", {"detector.onnx": {"size": 10, "sha256": "a" * 64},
+                  "vocab.json": {"size": 99, "sha256": "b" * 64}}),
+    ):
+        monkeypatch.setattr(
+            md, "VOP_MODEL_BUNDLES", {family: {"base_url": "http://example.invalid", "files": files}}
+        )
+        monkeypatch.setattr(md, "select_bundle_family", lambda bundles, fam=None, f=family: f)
+        monkeypatch.setenv("VOP_MODEL_DIR", str(outside_dir))
+        monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "4")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "10.0")
+
+        plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        with pytest.raises(ValueError, match="must resolve under"):
+            plugin._load_engine_session(lambda p: p)
+
+        assert existing_vocab.read_text(encoding="utf-8") == '["keep_me"]'
+
+
+def test_s3_shared_lock_preserves_healthy_vocab_unrelated_part_and_active_onnx(
+    tmp_path, monkeypatch
+):
+    """S3:
+    1. Vocab prefetch and full bundle download share the same .vop_jp61.lock and
+       a failing prefetch NEVER deletes a healthy published vocab.json.
+    2. Unrelated other.part files are never swept.
+    3. Shared detector.onnx is NOT deleted on a cache hit and NOT unlinked while
+       another builder holds LOCK_SH on .detector.onnx.use.lock."""
+    import fcntl
+    import hashlib
+    import io
+    import os
+    from utils import model_downloader as md
+
+    model_dir = tmp_path / "s3_models"
+    model_dir.mkdir()
+    other_part = model_dir / "other.part"
+    other_part.write_bytes(b"active-peer-part")
+
+    onnx_bytes = b"fake-e864-onnx-for-shm-tests"
+    vocab_bytes = json.dumps(["person", "chair"]).encode("utf-8")
+    vocab_meta = {"size": len(vocab_bytes), "sha256": hashlib.sha256(vocab_bytes).hexdigest()}
+    cache_dir = tmp_path / "s3_cache"
+    state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    # 1) Failing vocab prefetch against already-published healthy vocab.json
+    #    must use unified lock .vop_jp61.lock and NEVER delete vocab.json.
+    vocab_file = model_dir / "vocab.json"
+    vocab_file.write_bytes(vocab_bytes)
+    monkeypatch.setattr(md, "_open_url", lambda url, *, timeout=120: (_ for _ in ()).throw(OSError("net down")))
+    p_prefetch = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    p_prefetch._prefetch_vocabulary()
+    assert vocab_file.read_bytes() == vocab_bytes
+    assert other_part.read_bytes() == b"active-peer-part"
+
+    # Also simulate a failing download when vocab.json is published right before
+    # failure under unified lock -> healthy vocab.json survives and lock is unified.
+    seen_locks = []
+    real_ensure_bundle = md.ensure_verified_bundle
+
+    def _spy_bundle(name, mdir, base_url, files, progress_cb=None, *, max_attempts=3, lock_name=None):
+        seen_locks.append(lock_name or name)
+        return real_ensure_bundle(
+            name, mdir, base_url, files,
+            progress_cb=progress_cb, max_attempts=max_attempts, lock_name=lock_name,
+        )
+
+    monkeypatch.setattr(md, "ensure_verified_bundle", _spy_bundle)
+    p_prefetch._prefetch_vocabulary()
+    assert "vop/jp61" in seen_locks
+
+    # 2) While another builder holds LOCK_SH on .detector.onnx.use.lock, a
+    #    leader finishing its build MUST defer unlinking shared detector.onnx!
+    use_lock_path = model_dir / ".detector.onnx.use.lock"
+    with open(use_lock_path, "a+b") as reader_lock:
+        fcntl.flock(reader_lock.fileno(), fcntl.LOCK_SH)
+        try:
+            leader = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+            leader._load_engine_session(fake_session_cls)
+            assert (model_dir / "detector.onnx").is_file(), (
+                "shared detector.onnx must NOT be unlinked while another builder holds LOCK_SH"
+            )
+        finally:
+            fcntl.flock(reader_lock.fileno(), fcntl.LOCK_UN)
+
+    # 3) Follower cache hit MUST NOT unlink detector.onnx either!
+    follower = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    follower._load_engine_session(fake_session_cls)
+    assert (model_dir / "detector.onnx").is_file()
+    assert other_part.read_bytes() == b"active-peer-part"
+
+
+def test_s4_failed_session_and_frames_released_before_retry_attempt_two(
+    tmp_path, monkeypatch
+):
+    """S4: Failed deserialize attempts close/drop engine objects and release
+    exception frames before retry #2 so peak simultaneous live engines is 1."""
+    import weakref
+
+    cache_dir = tmp_path / "s4_cache"
+    _state, _fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "s4_models"))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    live_engines = 0
+    max_live_engines = 0
+    closed_count = 0
+    attempt_refs = []
+    attempt_num = 0
+
+    class _TrackedEngine:
+        def __init__(self):
+            nonlocal live_engines, max_live_engines
+            live_engines += 1
+            max_live_engines = max(max_live_engines, live_engines)
+            self.closed = False
+
+        def close(self):
+            nonlocal live_engines, closed_count
+            if not self.closed:
+                self.closed = True
+                live_engines -= 1
+                closed_count += 1
+
+    class _FlakySessionWithEngine:
+        def __init__(self, path):
+            nonlocal attempt_num
+            attempt_num += 1
+            engine = _TrackedEngine()
+            attempt_refs.append(weakref.ref(engine))
+            if attempt_num == 1:
+                try:
+                    raise ValueError("simulated post-engine init failure")
+                except BaseException:
+                    engine.close()
+                    raise
+            # On attempt 2, attempt 1's engine MUST already be closed AND GC'd!
+            assert attempt_refs[0]() is None, "stale engine from attempt 1 still alive on attempt 2!"
+            assert live_engines == 1
+            self._engine = engine
+
+        @property
+        def input_size(self):
+            return (768, 768)
+
+        def class_names(self):
+            return []
+
+        def close(self):
+            self._engine.close()
+
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    sess, _vocab, _prov = plugin._load_engine_session(_FlakySessionWithEngine)
+    assert sess is not None
+    assert attempt_num == 2
+    assert closed_count == 1
+    assert max_live_engines == 1
+
+
+def test_s5_stop_during_build_and_before_publish_and_cross_instance_isolation(
+    tmp_path, monkeypatch
+):
+    """S5:
+    1. stop() during build prevents deserialize, .loaders.json registration,
+       _model retention, and 'running' transition.
+    2. stop(B) while A is loading under an empty _nodes table does NOT cancel A."""
+    import os
+    import shutil
+    import tempfile
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_s5_")
+    try:
+        state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "s5_models"))
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+        orig_builder = vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder
+        in_build = threading.Event()
+        release_build = threading.Event()
+
+        def _gated_builder(onnx_path, engine_path, expected_sha):
+            in_build.set()
+            assert release_build.wait(timeout=5.0)
+            orig_builder(onnx_path, engine_path, expected_sha)
+
+        monkeypatch.setattr(
+            vop_plugin.VideoObjectPerceptionPlugin, "_run_trt_onnx_builder", staticmethod(_gated_builder)
+        )
+        import plugins.vision_runtime as vr
+        monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
+
+        # Case 1: stop() during build blocks deserialize, loaders, _model, and running!
+        p1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        assert p1.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})["state"] == "loading"
+        assert in_build.wait(timeout=5.0)
+
+        # Cross-instance stop("/cam/b") while "/cam/a" is loading MUST NOT cancel "/cam/a"!
+        p1.dispatch("vop", {"action": "stop", "instance_id": "/cam/b"})
+        assert p1.dispatch("vop", {"action": "info"})["state"] == "loading"
+
+        # Now stop("/cam/a") MUST cancel "/cam/a"!
+        p1.dispatch("vop", {"action": "stop", "instance_id": "/cam/a"})
+        assert p1.dispatch("vop", {"action": "info"})["state"] == "idle"
+        release_build.set()
+
+        # Wait for background thread to exit cleanly.
+        assert _wait_until(lambda: not p1._model_lock.locked(), timeout=5.0)
+        assert state["desers"] == 0, "stop() during build must prevent deserialize"
+        assert p1._model is None
+        assert p1._nodes == {}
+        assert p1.dispatch("vop", {"action": "info"})["state"] == "idle"
+        assert not [f for f in os.listdir(shm_dir) if f.endswith(".loaders.json")]
+
+        # Case 2: stop() right after deserialize closes unpublished session and never flips to running!
+        deser_entered = threading.Event()
+        deser_release = threading.Event()
+        closed_sessions = []
+
+        class _ClosingSession(fake_session_cls):
+            def __init__(self, path):
+                deser_entered.set()
+                assert deser_release.wait(timeout=5.0)
+                super().__init__(path)
+
+            def close(self):
+                closed_sessions.append(self)
+
+        monkeypatch.setattr(vr, "VisionEngineSession", _ClosingSession)
+        p2 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        assert p2.dispatch("vop", {"action": "start", "input_topic": "/cam/c"})["state"] == "loading"
+        assert deser_entered.wait(timeout=5.0)
+        p2.dispatch("vop", {"action": "stop", "instance_id": "/cam/c"})
+        deser_release.set()
+        assert _wait_until(lambda: not p2._model_lock.locked(), timeout=5.0)
+        assert len(closed_sessions) == 1, "unpublished session must be closed on cancel"
+        assert p2._model is None
+        assert p2._nodes == {}
+        assert p2.dispatch("vop", {"action": "info"})["state"] == "idle"
+        assert not [f for f in os.listdir(shm_dir) if f.endswith(".loaders.json")]
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_m1_nonblocking_flock_cancel_fresh_start_resets_error_and_thread_start_rollback(
+    tmp_path, monkeypatch
+):
+    """M1:
+    1. Peer holds build.lock -> waiting container cancels promptly via LOCK_NB on stop().
+    2. Fresh start() resets stale _model_load_error and succeeds.
+    3. Thread.start() failure rolls back _model_loading cleanly."""
+    import fcntl
+    import os
+    import time
+    from utils import model_downloader as md
+
+    cache_dir = tmp_path / "m1_cache"
+    cache_dir.mkdir()
+    _state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "m1_models"))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "2")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    import plugins.vision_runtime as vr
+    monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
+
+    # 1) Hold build.lock externally -> start() waits in LOCK_NB loop -> stop() aborts in <1s!
+    lock_path = cache_dir / "build.lock"
+    with open(lock_path, "a+b") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        p_wait = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        assert p_wait.dispatch("vop", {"action": "start", "input_topic": "/cam/lock"})["state"] == "loading"
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        p_wait.dispatch("vop", {"action": "stop"})
+        assert _wait_until(lambda: not p_wait._model_lock.locked(), timeout=2.0)
+        assert time.monotonic() - t0 < 1.5
+        assert p_wait.dispatch("vop", {"action": "info"})["state"] == "idle"
+        fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    # 2) Exhaust retries -> state='error', then explicit fresh start() resets error & succeeds!
+    orig_ensure = md.ensure_vop_model
+    fail_mode = {"fail": True}
+
+    def _toggle_ensure(model_dir, family=None, progress_cb=None):
+        if fail_mode["fail"]:
+            raise OSError("temporary outage")
+        return orig_ensure(model_dir, family=family, progress_cb=progress_cb)
+
+    monkeypatch.setattr(md, "ensure_vop_model", _toggle_ensure)
+    p_retry = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    p_retry.dispatch("vop", {"action": "start", "input_topic": "/cam/reset"})
+    assert _wait_until(lambda: p_retry.dispatch("vop", {"action": "info"})["state"] == "error", timeout=5.0)
+
+    fail_mode["fail"] = False
+    fresh = p_retry.dispatch("vop", {"action": "start", "input_topic": "/cam/reset"})
+    assert fresh["state"] == "loading"
+    assert _wait_until(lambda: p_retry.dispatch("vop", {"action": "info"})["state"] == "running", timeout=5.0)
+    assert p_retry._model_load_error is None
+    p_retry.dispatch("vop", {"action": "stop"})
+
+    # 3) Thread.start() failure rolls back _model_loading cleanly.
+    p_thr = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    monkeypatch.setattr(
+        threading.Thread,
+        "start",
+        lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")),
+    )
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        p_thr.dispatch("vop", {"action": "start", "input_topic": "/cam/thr"})
+    assert p_thr._model_loading is False
+    assert p_thr.dispatch("vop", {"action": "info"})["state"] == "idle"
+
+
+def test_m2_transient_eio_reading_meta_retries_without_purging_healthy_cache_or_loaders(
+    tmp_path, monkeypatch
+):
+    """M2: Transient OSError(EIO) reading .meta.json retries cleanly WITHOUT
+    wiping a healthy cached .engine, .meta.json, or .loaders.json."""
+    import builtins
+    import errno
+    import os
+    import shutil
+    import tempfile
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_m2_")
+    try:
+        state, fake_session_cls, builder_mod = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "m2_models"))
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+        # Leader populates healthy cache + .loaders.json (1 loader).
+        leader = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        _, _, prov0 = leader._load_engine_session(fake_session_cls)
+        engine_path = prov0["engine_path"]
+        meta_path = builder_mod.meta_path_for(engine_path)
+        loaders_path = leader._loaders_path_for(engine_path)
+        assert state["builds"] == 1
+        assert os.path.isfile(loaders_path)
+
+        # Inject transient EIO once when follower opens .meta.json!
+        real_open = builtins.open
+        eio_injected = {"done": False}
+
+        def _eio_once_open(file, *args, **kwargs):
+            if str(file) == meta_path and not eio_injected["done"]:
+                eio_injected["done"] = True
+                raise OSError(errno.EIO, "transient input/output error reading meta")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", _eio_once_open)
+        follower = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        sess, _vocab, _prov = follower._load_engine_session(fake_session_cls)
+        assert sess is not None
+        assert eio_injected["done"] is True
+        assert state["builds"] == 1, "transient EIO must NOT purge or rebuild healthy cache"
+        assert os.path.isfile(engine_path)
+        assert os.path.isfile(meta_path)
+        loaders_data = json.loads(real_open(loaders_path, encoding="utf-8").read())
+        assert {r["loader_id"] for r in loaders_data["loaders"]} == {
+            leader._loader_id,
+            follower._loader_id,
+        }
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_m3_transient_makedirs_eio_retries_and_root_cause_wire_timeout_surfaces(
+    tmp_path, monkeypatch
+):
+    """M3: Transient EIO in os.makedirs(model_dir) retries cleanly, and a
+    chained TimeoutError('wire_timeout') surfaces in final vop info error."""
+    import errno
+    import os
+    from utils import model_downloader as md
+
+    cache_dir = tmp_path / "m3_cache"
+    model_dir = tmp_path / "m3_models"
+    state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    # Part A: transient EIO in os.makedirs(model_dir) is retried cleanly.
+    real_makedirs = os.makedirs
+    makedirs_failed = {"done": False}
+
+    def _flaky_makedirs(name, mode=0o777, exist_ok=False):
+        if os.path.abspath(str(name)) == os.path.abspath(str(model_dir)) and not makedirs_failed["done"]:
+            makedirs_failed["done"] = True
+            raise OSError(errno.EIO, "transient mkdir EIO")
+        return real_makedirs(name, mode=mode, exist_ok=exist_ok)
+
+    monkeypatch.setattr(os, "makedirs", _flaky_makedirs)
+    p_ok = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    sess, _vocab, _prov = p_ok._load_engine_session(fake_session_cls)
+    assert sess is not None
+    assert makedirs_failed["done"] is True
+    assert state["builds"] == 1
+
+    # Part B: chained TimeoutError("wire_timeout") surfaces in final vop info!
+    monkeypatch.setattr(os, "makedirs", real_makedirs)
+    cache_dir2 = tmp_path / "m3_cache_err"
+    monkeypatch.setenv("VOP_TRT_CACHE_DIR", str(cache_dir2))
+
+    def _wrapped_timeout_ensure(mdir, family=None, progress_cb=None):
+        try:
+            raise TimeoutError("wire_timeout")
+        except TimeoutError as cause:
+            raise RuntimeError("[model_downloader] vop/jp61: failed to download detector.onnx") from cause
+
+    monkeypatch.setattr(md, "ensure_vop_model", _wrapped_timeout_ensure)
+    import plugins.vision_runtime as vr
+    monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
+
+    p_err = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    p_err.dispatch("vop", {"action": "start", "input_topic": "/cam/m3"})
+    assert _wait_until(lambda: p_err.dispatch("vop", {"action": "info"})["state"] == "error", timeout=5.0)
+    desc = p_err.dispatch("vop", {"action": "info"})["desc"]
+    assert "wire_timeout" in desc
+    assert "TimeoutError" in desc
+
+
+def test_m4_extreme_and_non_finite_retry_env_vars_never_overflow(monkeypatch):
+    """M4: Non-finite BASE_S/CAP_S (inf, nan) and huge MAX clamp safely and
+    never raise OverflowError."""
+    import math
+
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "999999")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "inf")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_CAP_S", "inf")
+    max_a, base_s, cap_s = vop_plugin.VideoObjectPerceptionPlugin._startup_retry_config()
+    assert 1 <= max_a <= 20
+    assert math.isfinite(base_s) and 0.0 <= base_s <= 300.0
+    assert math.isfinite(cap_s) and 0.0 <= cap_s <= 300.0
+
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "nan")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_CAP_S", "-inf")
+    max_a2, base_s2, cap_s2 = vop_plugin.VideoObjectPerceptionPlugin._startup_retry_config()
+    assert math.isfinite(base_s2) and math.isfinite(cap_s2)
+
+    # Direct calls with extreme values must also saturate cleanly without OverflowError!
+    for args in (
+        (999999, 2.0, 15.0),
+        (999999, float("inf"), float("inf")),
+        (5000, float("nan"), 10.0),
+        (5000, 1e300, 1e300),
+    ):
+        delay = vop_plugin.VideoObjectPerceptionPlugin._startup_backoff_seconds(*args)
+        assert math.isfinite(delay) and 0.0 <= delay <= 300.0
+
+
+def test_m5_prebuilt_engine_strictly_forbids_dev_shm_under_all_env_overrides(
+    tmp_path, monkeypatch
+):
+    """M5: Prebuilt .engine path filters /dev/shm out of ALL lock candidates
+    (including explicit VOP_TRT_LOAD_LOCK_DIR=/dev/shm/x and TMPDIR=/dev/shm),
+    recording 0 /dev/shm filesystem accesses."""
+    import builtins
+    import os
+
+    ro_dir = tmp_path / "m5_ro_models"
+    ro_dir.mkdir()
+    engine_path = ro_dir / "prebuilt.engine"
+    engine_path.write_bytes(b"prebuilt-bytes")
+
+    monkeypatch.setenv("VOP_TRT_LOAD_LOCK_DIR", "/dev/shm/vop_forbidden_lock_dir")
+    monkeypatch.setenv("TMPDIR", "/dev/shm")
+    monkeypatch.setattr("tempfile.tempdir", None)
+
+    shm_touches = []
+    real_open = builtins.open
+    real_makedirs = os.makedirs
+
+    def _guard_open(file, *args, **kwargs):
+        s = str(file)
+        if s == "/dev/shm" or s.startswith("/dev/shm/"):
+            shm_touches.append(("open", s))
+        if s.startswith(str(ro_dir)) and ("a" in str(args[:1]) or "w" in str(args[:1])):
+            raise PermissionError("read-only model dir")
+        return real_open(file, *args, **kwargs)
+
+    def _guard_makedirs(name, mode=0o777, exist_ok=False):
+        s = str(name)
+        if s == "/dev/shm" or s.startswith("/dev/shm/"):
+            shm_touches.append(("makedirs", s))
+        return real_makedirs(name, mode=mode, exist_ok=exist_ok)
+
+    monkeypatch.setattr(builtins, "open", _guard_open)
+    monkeypatch.setattr(os, "makedirs", _guard_makedirs)
+
+    lock_path = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(
+        str(engine_path)
+    )
+    assert not vop_plugin.VideoObjectPerceptionPlugin._is_dev_shm_path(lock_path)
+    assert shm_touches == [], f"prebuilt lock touched /dev/shm: {shm_touches}"
+
+    # Full configured prebuilt load also makes 0 /dev/shm accesses.
+    plugin = vop_plugin.VideoObjectPerceptionPlugin(
+        {"model": str(engine_path)}, "testns", _FakeExecutor()
+    )
+    sess, _vocab, prov = plugin._load_engine_session(lambda p: p)
+    assert sess == str(engine_path)
+    assert prov["engine_path"] == str(engine_path)
+    assert shm_touches == []
+
+
+def test_multiprocess_distinct_pids_lock_relay_and_shm_cleanup(tmp_path):
+    """Multi-process (distinct OS PIDs) 4-container lock-relay stress test in
+    /dev/shm verifying cross-process flock serialization, leader failure relay,
+    independent sessions, and exact 4/4 /dev/shm cleanup."""
+    import os
+    import pathlib
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_mp_")
+    perception_root = str(pathlib.Path(__file__).resolve().parents[1])
+    worker_script = tmp_path / "mp_worker.py"
+    worker_script.write_text(
+        """
+import hashlib, json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, os.path.join(sys.argv[1], "tests"))
+import vision_stubs  # installs ROS stubs
+import plugins.vop as vop_plugin
+from utils import model_downloader as md, tensorrt_runtime as trt_rt, trt_onnx_builder as tb
+
+shm_dir = sys.argv[2]
+model_dir = sys.argv[3]
+worker_idx = int(sys.argv[4])
+fail_flag_file = sys.argv[5]
+release_flag_file = sys.argv[6]
+
+onnx_bytes = b"mp-fake-e864-onnx"
+onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
+vocab_bytes = json.dumps(["person", "chair"]).encode("utf-8")
+vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
+engine_bytes = b"mp-serialized-engine"
+engine_sha = hashlib.sha256(engine_bytes).hexdigest()
+
+md.VOP_MODEL_BUNDLES = {
+    "jp61": {
+        "base_url": "http://example.invalid",
+        "files": {
+            "detector.onnx": {"size": len(onnx_bytes), "sha256": onnx_sha},
+            "vocab.json": {"size": len(vocab_bytes), "sha256": vocab_sha},
+        },
+    }
+}
+md.select_bundle_family = lambda bundles, family=None: "jp61"
+md.require_models_subpath = lambda path: str(path)
+trt_rt.tensorrt_version = lambda: "10.4.0.26"
+
+os.environ["VOP_TRT_CACHE_DIR"] = shm_dir
+os.environ["VOP_MODEL_DIR"] = model_dir
+os.environ["VOP_TRT_SHM_CLEANUP_AFTER"] = "4"
+os.environ["VOP_STARTUP_RETRY_MAX"] = "4"
+os.environ["VOP_STARTUP_RETRY_BASE_S"] = "0.05"
+
+def fake_ensure(mdir, family=None, progress_cb=None):
+    # First process to reach download fails once to trigger cross-process lock relay!
+    try:
+        fd = os.open(fail_flag_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+        raise OSError("injected cross-process leader download error")
+    except FileExistsError:
+        pass
+    os.makedirs(mdir, exist_ok=True)
+    op = os.path.join(mdir, "detector.onnx")
+    vp = os.path.join(mdir, "vocab.json")
+    open(op, "wb").write(onnx_bytes)
+    open(vp, "wb").write(vocab_bytes)
+    return {"detector.onnx": op, "vocab.json": vp}
+
+def fake_build(onnx_path, engine_path, expected_sha):
+    time.sleep(0.05)
+    open(engine_path, "wb").write(engine_bytes)
+    pol = tb.resolve_build_policy(fp16=True)
+    dig = tb.compute_build_policy_digest(onnx_sha, "10.4.0.26", **pol)
+    meta = {
+        "onnx_sha256": onnx_sha, "onnx_bytes": len(onnx_bytes),
+        "trt_version": "10.4.0.26", "engine_sha256": engine_sha,
+        "engine_bytes": len(engine_bytes), "fp16": True, "policy_digest": dig,
+    }
+    open(tb.meta_path_for(engine_path), "w", encoding="utf-8").write(json.dumps(meta))
+
+class FakeSess:
+    def __init__(self, path):
+        assert open(path, "rb").read() == engine_bytes
+        self.pid = os.getpid()
+    @property
+    def input_size(self):
+        return (768, 768)
+    def class_names(self):
+        return []
+
+md.ensure_vop_model = fake_ensure
+vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder = staticmethod(fake_build)
+plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", vision_stubs._FakeExecutor())
+sess, vocab, prov = plugin._load_engine_session(FakeSess)
+print(json.dumps({"pid": os.getpid(), "vocab": vocab, "shm_cleaned": prov["shm_cleaned"], "engine_path": prov["engine_path"]}), flush=True)
+# Stay alive like real inference containers until all 4 workers finish loading.
+deadline = time.monotonic() + 10.0
+while not os.path.exists(release_flag_file) and time.monotonic() < deadline:
+    time.sleep(0.02)
+""",
+        encoding="utf-8",
+    )
+
+    try:
+        fail_flag = str(tmp_path / "mp_fail_once.flag")
+        release_flag = str(tmp_path / "mp_release.flag")
+        procs = []
+        for i in range(4):
+            mdir = str(tmp_path / f"mp_model_{i}")
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-B", str(worker_script), perception_root, shm_dir, mdir, str(i), fail_flag, release_flag],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        outputs = []
+        try:
+            for p in procs:
+                line = p.stdout.readline()
+                assert line, f"worker exited early without output: {p.stderr.read()}"
+                outputs.append(json.loads(line.strip()))
+        finally:
+            (tmp_path / "mp_release.flag").write_text("done", encoding="utf-8")
+            for p in procs:
+                _, err = p.communicate(timeout=15)
+                assert p.returncode == 0, f"worker failed (rc={p.returncode}): {err}"
+
+        assert len({o["pid"] for o in outputs}) == 4
+        assert [o["shm_cleaned"] for o in outputs].count(True) == 1
+        assert all(o["vocab"] == ["person", "chair"] for o in outputs)
+        assert not os.path.exists(outputs[0]["engine_path"])
+        assert os.path.isfile(os.path.join(shm_dir, "build.lock"))
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)

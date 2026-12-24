@@ -468,19 +468,26 @@ class VisionEngineSession:
         from utils.tensorrt_runtime import TensorRTEngine
 
         self._engine = TensorRTEngine(engine_path, device_id=device_id)
-        shape = self._engine.input_shape or self._engine.optimization_shape
-        if shape is None or len(shape) != 4:
-            raise VisionDecodeError(
-                f"vision engine must take one NCHW input; got shape {shape}"
+        try:
+            shape = self._engine.input_shape or self._engine.optimization_shape
+            if shape is None or len(shape) != 4:
+                raise VisionDecodeError(
+                    f"vision engine must take one NCHW input; got shape {shape}"
+                )
+            self._in_c, self._in_h, self._in_w = int(shape[1]), int(shape[2]), int(shape[3])
+            self._infer_lock = threading.Lock()
+            self._canvas: Optional[np.ndarray] = np.full(
+                (self._in_h, self._in_w, self._in_c), PAD_VALUE, dtype=np.uint8
             )
-        self._in_c, self._in_h, self._in_w = int(shape[1]), int(shape[2]), int(shape[3])
-        self._infer_lock = threading.Lock()
-        self._canvas: Optional[np.ndarray] = np.full(
-            (self._in_h, self._in_w, self._in_c), PAD_VALUE, dtype=np.uint8
-        )
-        self._blob: Optional[np.ndarray] = np.empty(
-            (1, self._in_c, self._in_h, self._in_w), dtype=self._engine.input_dtype
-        )
+            self._blob: Optional[np.ndarray] = np.empty(
+                (1, self._in_c, self._in_h, self._in_w), dtype=self._engine.input_dtype
+            )
+        except BaseException:
+            try:
+                self._engine.close()
+            except Exception:
+                pass
+            raise
         log.info("[vision] engine %s input %dx%d, outputs %s",
                  engine_path, self._in_w, self._in_h, self._engine.output_names)
 

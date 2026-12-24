@@ -375,7 +375,8 @@ def select_bundle_family(bundles: dict, family: str | None = None) -> str:
 
 
 def ensure_verified_bundle(
-    name: str, model_dir: str, base_url, files: dict, progress_cb=None
+    name: str, model_dir: str, base_url, files: dict, progress_cb=None,
+    *, max_attempts: int = 3, lock_name: str | None = None,
 ) -> dict[str, str]:
     """Ensure a size/SHA256-pinned bundle is present and valid in model_dir.
 
@@ -400,7 +401,8 @@ def ensure_verified_bundle(
     # Platform instances share /models. Serialize the download so a cold
     # multi-instance launch fetches one copy instead of one per process; a
     # waiter re-checks the bundle once it gets the lock.
-    lock_path = os.path.join(model_dir, f".{name.replace('/', '_')}.lock")
+    effective_lock = (lock_name or name).replace("/", "_")
+    lock_path = os.path.join(model_dir, f".{effective_lock}.lock")
     with open(lock_path, "a+b") as lock_file:
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -408,23 +410,49 @@ def ensure_verified_bundle(
             if _bundle_matches(model_dir, files):
                 log.info(f"[model_downloader] {name}: verified by another instance")
                 return paths
-            _download_verified_bundle(name, base_url, model_dir, files,
-                                      progress_cb=progress_cb)
+            if max_attempts != 3:
+                _download_verified_bundle(
+                    name, base_url, model_dir, files,
+                    progress_cb=progress_cb, max_attempts=max_attempts,
+                )
+            else:
+                _download_verified_bundle(
+                    name, base_url, model_dir, files,
+                    progress_cb=progress_cb,
+                )
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     return paths
 
 
+def _inspect_pinned_file(path: str, metadata: dict) -> str:
+    """Classify a pinned file as 'valid', 'missing', or 'corrupt'.
+
+    Transient I/O errors (such as EIO/ESTALE) are allowed to propagate so
+    callers never mistake a temporary read failure for file corruption.
+    """
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return "missing"
+    if not os.path.isfile(path) or st.st_size != metadata["size"]:
+        return "corrupt"
+    try:
+        _verify_pinned_file(path, metadata)
+    except FileNotFoundError:
+        return "missing"
+    except ValueError:
+        return "corrupt"
+    return "valid"
+
+
 def _file_matches(path: str, metadata: dict) -> bool:
     """Return whether one file exists and matches its pinned size and SHA256."""
     try:
-        if not os.path.isfile(path):
-            return False
-        _verify_pinned_file(path, metadata)
-    except (OSError, ValueError):
+        return _inspect_pinned_file(path, metadata) == "valid"
+    except OSError:
         return False
-    return True
 
 
 def _bundle_matches(model_dir: str, files: dict) -> bool:
@@ -476,12 +504,15 @@ def _verify_pinned_file(path: str, metadata: dict) -> None:
 def _fetch_pinned_file(
     name: str, url: str, destination: str, metadata: dict, label: str = "",
     progress_cb=None, done_bytes: int = 0, total_bytes: int = 0,
+    max_attempts: int = 3,
 ) -> None:
     """Download one URL to destination, verifying its pinned size and SHA256.
 
-    Retries three times with a short backoff, leaving no partial file behind:
-    a truncated download fails _verify_pinned_file, which is caught here, so a
-    flaky link costs a retry rather than a corrupt model.
+    Retries up to ``max_attempts`` times (default 3) with a short backoff,
+    writing each attempt to a unique per-attempt temp file and atomically
+    replacing ``destination`` only after size and SHA256 verification pass.
+    On failure only this attempt's temp file is removed; existing target files
+    are never deleted concurrently out from under other workers.
 
     `progress_cb(pct, mb_done, mb_total)` matches _progress_hook's contract so a
     caller can pass the same callback on either path. `done_bytes`/`total_bytes`
@@ -491,8 +522,9 @@ def _fetch_pinned_file(
     """
     label = label or os.path.basename(destination)
     total_bytes = total_bytes or int(metadata.get("size") or 0)
+    attempts = max(1, int(max_attempts))
     last_error = None
-    for attempt in range(1, 4):
+    for attempt in range(1, attempts + 1):
         tmp_dest = (
             f"{destination}.tmp.{os.getpid()}."
             f"{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
@@ -500,7 +532,7 @@ def _fetch_pinned_file(
         try:
             log.info(
                 f"[model_downloader] {name}: downloading {label} "
-                f"(attempt {attempt}/3)"
+                f"(attempt {attempt}/{attempts})"
             )
             fetched = 0
             last_pct = 0
@@ -537,12 +569,7 @@ def _fetch_pinned_file(
                     os.unlink(tmp_dest)
                 except OSError:
                     pass
-            if os.path.isfile(destination) and not _file_matches(destination, metadata):
-                try:
-                    os.unlink(destination)
-                except OSError:
-                    pass
-            if attempt < 3:
+            if attempt < attempts:
                 time.sleep(3)
         except BaseException:
             if os.path.exists(tmp_dest):
@@ -552,7 +579,8 @@ def _fetch_pinned_file(
                     pass
             raise
     raise RuntimeError(
-        f"[model_downloader] {name}: failed to download {label}"
+        f"[model_downloader] {name}: failed to download {label}: "
+        f"{type(last_error).__name__}: {last_error}"
     ) from last_error
 
 
@@ -647,7 +675,8 @@ def _order_sources(name: str, sources: list, files: dict) -> list:
 
 
 def _download_verified_bundle(
-    name: str, base_url: str, model_dir: str, files: dict, progress_cb=None
+    name: str, base_url: str, model_dir: str, files: dict, progress_cb=None,
+    *, max_attempts: int = 3,
 ) -> None:
     """Download and verify a multi-file model before replacing its destination.
 
@@ -674,11 +703,18 @@ def _download_verified_bundle(
             last_error = None
             for index, source in enumerate(sources):
                 try:
-                    _fetch_pinned_file(name, _source_url(source, filename),
-                                       destination, metadata, label=filename,
-                                       progress_cb=progress_cb,
-                                       done_bytes=done_bytes,
-                                       total_bytes=total_bytes)
+                    fetch_kwargs = dict(
+                        label=filename,
+                        progress_cb=progress_cb,
+                        done_bytes=done_bytes,
+                        total_bytes=total_bytes,
+                    )
+                    if max_attempts != 3:
+                        fetch_kwargs["max_attempts"] = max_attempts
+                    _fetch_pinned_file(
+                        name, _source_url(source, filename),
+                        destination, metadata, **fetch_kwargs,
+                    )
                     last_error = None
                     break
                 except Exception as error:      # noqa: BLE001 — try the next host
@@ -695,13 +731,6 @@ def _download_verified_bundle(
                         + (f"; {remaining} source(s) left" if remaining else "")
                     )
             if last_error is not None:
-                for target_name, target_meta in files.items():
-                    cached_target = os.path.join(model_dir, target_name)
-                    if os.path.isfile(cached_target) and not _file_matches(cached_target, target_meta):
-                        try:
-                            os.unlink(cached_target)
-                        except OSError:
-                            pass
                 raise last_error
             done_bytes += int(metadata.get("size") or 0)
 
@@ -1562,7 +1591,7 @@ ACTION_MODEL_BUNDLES = {
 
 def _ensure_vision_bundle(
     kind: str, bundles: dict, model_dir: str, family: str | None = None,
-    progress_cb=None,
+    progress_cb=None, *, max_attempts: int = 3,
 ) -> dict[str, str]:
     """Shared body of ensure_vop_model / ensure_depth_model.
 
@@ -1589,6 +1618,11 @@ def _ensure_vision_bundle(
             "SHA256 of the *uploaded* copy here"
         )
     log.info(f"[model_downloader] {kind}: using {key} bundle")
+    if max_attempts != 3:
+        return ensure_verified_bundle(
+            f"{kind}/{key}", model_dir, entry["base_url"], entry["files"],
+            progress_cb=progress_cb, max_attempts=max_attempts,
+        )
     return ensure_verified_bundle(
         f"{kind}/{key}", model_dir, entry["base_url"], entry["files"],
         progress_cb=progress_cb,
@@ -1634,8 +1668,13 @@ def ensure_depthart_model(model_dir: str = "/models/depthart", family: str | Non
 
 
 def ensure_vop_model(model_dir: str, family: str | None = None,
-                     progress_cb=None) -> dict[str, str]:
+                     progress_cb=None, *, max_attempts: int = 3) -> dict[str, str]:
     """Ensure the vop detection engine + its frozen vocabulary are present."""
+    if max_attempts != 3:
+        return _ensure_vision_bundle(
+            "vop", VOP_MODEL_BUNDLES, model_dir, family,
+            progress_cb=progress_cb, max_attempts=max_attempts,
+        )
     return _ensure_vision_bundle("vop", VOP_MODEL_BUNDLES, model_dir, family,
                                  progress_cb=progress_cb)
 
