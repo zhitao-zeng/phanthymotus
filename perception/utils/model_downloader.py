@@ -5,6 +5,7 @@ utils/model_downloader.py — Auto-download sherpa-onnx models from COS if missi
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import os
 import tarfile
@@ -12,8 +13,35 @@ import tempfile
 import time
 import zipfile
 from urllib.error import URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen, urlretrieve
+from urllib.parse import quote, urlparse
+from urllib.request import ProxyHandler, Request, build_opener, urlopen, urlretrieve
+
+_STDLIB_URLOPEN = urlopen
+_DIRECT_OPENER = build_opener(ProxyHandler({}))
+
+
+def _is_private_or_loopback_url(url_or_req) -> bool:
+    raw = url_or_req.full_url if isinstance(url_or_req, Request) else str(url_or_req)
+    host = urlparse(raw).hostname
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def _open_url(url_or_req, *, timeout: int):
+    """Open URL, bypassing HTTP(S) proxy env vars for private LAN/loopback hosts.
+
+    Preserves monkeypatching of module-level `urlopen` in unit tests.
+    """
+    if urlopen is _STDLIB_URLOPEN and _is_private_or_loopback_url(url_or_req):
+        return _DIRECT_OPENER.open(url_or_req, timeout=timeout)
+    return urlopen(url_or_req, timeout=timeout)
 
 try:  # Linux only; the perception images are Linux, dev hosts may not be.
     import fcntl
@@ -469,7 +497,7 @@ def _fetch_pinned_file(
             )
             fetched = 0
             last_pct = 0
-            with urlopen(url, timeout=120) as response, open(destination, "wb") as output:
+            with _open_url(url, timeout=120) as response, open(destination, "wb") as output:
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
@@ -548,7 +576,7 @@ def _probe_source(source: str, filename: str) -> float:
     request = Request(url, headers={"Range": f"bytes=0-{_PROBE_BYTES - 1}"})
     start = time.monotonic()
     try:
-        with urlopen(request, timeout=_PROBE_TIMEOUT) as response:
+        with _open_url(request, timeout=_PROBE_TIMEOUT) as response:
             read = len(response.read(_PROBE_BYTES))
     except Exception as error:      # noqa: BLE001 — an unusable source is a result
         log.info(f"[model_downloader] probe failed for {url}: {error}")
@@ -1280,20 +1308,18 @@ _VOP_VOCAB = {
     "sha256": "5aaa0f34df07fff0037318c4100f40bf55b62beb439b89f60b6641924f17fd3b",
 }
 
-VOP_OVDEIM_REVISION = "b5dca4b7adc8c847d1f6581c89e864e640a3c0a0"
-VOP_OVDEIM_BASE = os.environ.get(
-    "VOP_OVDEIM_MODEL_BASE_URL",
-    "https://www.modelscope.cn/models/Flame4pd/"
-    f"vop-ovdeim-m-jp61-trt/resolve/{VOP_OVDEIM_REVISION}",
+VOP_E864_BASE = os.environ.get(
+    "VOP_E864_MODEL_BASE_URL",
+    "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-e864-20261224-63a62b99",
 )
 
 VOP_MODEL_BUNDLES = {
     "jp61": {
-        "base_url": f"{VOP_OVDEIM_BASE}/tensorrt-jp61-trt10.4-orin-768",
+        "base_url": VOP_E864_BASE,
         "files": {
-            "ovdeim-m-768-vop220.engine": {
-                "size": 45065692,
-                "sha256": "0d4dfecd578548e057169099c0b7b290af32df8108c67e6b9405819ac4ccbe1e",
+            "detector.onnx": {
+                "size": 112263791,
+                "sha256": "63a62b99db888a3a4a3f3f86402f23f3964059a234c82d25b51c9dfaa24a6f0a",
             },
             "vocab.json": {
                 "size": 3446,

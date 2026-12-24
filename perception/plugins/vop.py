@@ -36,10 +36,19 @@ import json
 import logging
 import os
 import queue
+import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+try:  # Linux only; Jetson perception containers are Linux.
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 import numpy as np
 import rclpy
@@ -362,7 +371,7 @@ TOOLS = [
         "configSchema": {
             "type": "object",
             "properties": {
-                "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.51, "scope": "instance"},
+                "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.23, "scope": "instance"},
                 "fps":        {"type": "integer", "description": "Max inference frames per second", "default": 5, "scope": "instance"},
                 # Both govern the *streamed* payload only. The one-shot photo
                 # actions always answer in full: that reply is asked for once
@@ -598,7 +607,7 @@ class VideoObjectPerceptionPlugin:
         # Kept whole for the image-source helpers, which read image_roots and
         # max_image_bytes straight from it (see plugins/image_input.py).
         self._plugin_cfg = dict(plugin_cfg or {})
-        self._confidence = float(plugin_cfg.get("confidence", 0.51))
+        self._confidence = float(plugin_cfg.get("confidence", 0.23))
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
@@ -736,9 +745,7 @@ class VideoObjectPerceptionPlugin:
 
             from plugins.vision_runtime import VisionEngineSession
 
-            engine_path, vocab = self._resolve_engine()
-            log.info(f"[vop] loading engine: {engine_path}")
-            self._model = VisionEngineSession(engine_path)
+            self._model, vocab, provenance = self._load_engine_session(VisionEngineSession)
             # The engine's own metadata wins over the bundled vocab.json: it was
             # written by the export that baked the classes into the weights, so
             # it cannot be stale or out of order. vocab.json only covers an
@@ -747,9 +754,290 @@ class VideoObjectPerceptionPlugin:
             if not self._vocabulary:
                 log.warning("[vop] engine carries no class names and no vocab.json "
                             "was readable — detections will be labelled by index")
-            log.info(f"[vop] engine loaded: {self._model_name} "
-                     f"input={self._model.input_size}, "
-                     f"{len(self._vocabulary)} classes")
+            log.info(
+                "[vop] engine loaded: model=%s input=%s onnx_sha256=%s "
+                "engine_path=%s engine_sha256=%s confidence=%.2f vocab_len=%d",
+                self._model_name,
+                self._model.input_size,
+                provenance.get("onnx_sha256", "prebuilt"),
+                provenance.get("engine_path", ""),
+                provenance.get("engine_sha256", "unknown"),
+                self._confidence,
+                len(self._vocabulary),
+            )
+
+    @staticmethod
+    def _resolve_trt_cache_dir(onnx_sha12: str, model_dir: str) -> str:
+        """Select shared /dev/shm cache dir (for --ipc=host multi-container reuse),
+        falling back to model_dir if /dev/shm is unavailable or unwritable."""
+        explicit = os.environ.get("VOP_TRT_CACHE_DIR", "").strip()
+        candidates = [explicit] if explicit else [f"/dev/shm/vop_trt_cache_{onnx_sha12}"]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                os.makedirs(candidate, exist_ok=True)
+                probe = os.path.join(
+                    candidate, f".probe.{os.getpid()}.{threading.get_ident()}"
+                )
+                with open(probe, "wb") as handle:
+                    handle.write(b"1")
+                os.unlink(probe)
+                return candidate
+            except OSError as exc:
+                log.warning(
+                    "[vop] TRT cache dir %s unavailable (%s); falling back to %s",
+                    candidate, exc, model_dir,
+                )
+        os.makedirs(model_dir, exist_ok=True)
+        return model_dir
+
+    @staticmethod
+    def _copy_file_atomic(src: str, dst: str, expected_sha256: Optional[str] = None) -> None:
+        from utils.trt_onnx_builder import sha256_file
+
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(src, "rb") as fin, open(tmp, "wb") as fout:
+                shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
+                fout.flush()
+                os.fsync(fout.fileno())
+            if expected_sha256 is not None:
+                _, actual_sha = sha256_file(tmp)
+                if actual_sha != expected_sha256:
+                    raise ValueError(
+                        f"copied file SHA256 mismatch for {dst}: "
+                        f"expected {expected_sha256}, got {actual_sha}"
+                    )
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+        except Exception:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
+
+    @staticmethod
+    def _run_trt_onnx_builder(onnx_path: str, engine_path: str, onnx_sha256: str) -> None:
+        """Build TensorRT engine in an isolated subprocess so builder RAM is freed on exit."""
+        perception_root = str(Path(__file__).resolve().parents[1])
+        cmd = [
+            sys.executable,
+            "-m",
+            "utils.trt_onnx_builder",
+            "--onnx",
+            str(onnx_path),
+            "--engine",
+            str(engine_path),
+            "--onnx-sha256",
+            str(onnx_sha256),
+            "--fp16",
+        ]
+        log.info("[vop] spawning isolated TRT builder subprocess: %s", " ".join(cmd))
+        proc = subprocess.run(
+            cmd,
+            cwd=perception_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if proc.stdout:
+            for line in proc.stdout.splitlines():
+                log.info("[vop][trt_builder] %s", line)
+        if proc.returncode != 0:
+            tail = "\n".join((proc.stdout or "").splitlines()[-20:])
+            raise RuntimeError(
+                f"TRT ONNX builder subprocess failed (exit={proc.returncode}): {tail}"
+            )
+
+    def _ensure_local_vocab(
+        self, key: str, entry: dict, model_dir: str, shared_vocab: str
+    ) -> Optional[str]:
+        """Ensure vocab.json is in model_dir without downloading detector.onnx."""
+        from utils.model_downloader import _file_matches, ensure_verified_bundle
+
+        vocab_meta = entry["files"].get("vocab.json")
+        if not vocab_meta:
+            return None
+        local_vocab = os.path.join(model_dir, "vocab.json")
+        if _file_matches(local_vocab, vocab_meta):
+            return local_vocab
+        if (
+            os.path.abspath(shared_vocab) != os.path.abspath(local_vocab)
+            and _file_matches(shared_vocab, vocab_meta)
+        ):
+            self._copy_file_atomic(shared_vocab, local_vocab, vocab_meta["sha256"])
+            return local_vocab
+        paths = ensure_verified_bundle(
+            f"vop/{key}/vocab", model_dir, entry["base_url"], {"vocab.json": vocab_meta}
+        )
+        return paths.get("vocab.json")
+
+    def _load_engine_session(self, session_cls):
+        """Resolve (or serially build from ONNX) and deserialize VisionEngineSession.
+
+        For ONNX-backed bundles (e.g. JP6.1 e864), acquires a shared `/dev/shm`
+        file lock across BOTH leader build / follower cache reuse AND
+        `VisionEngineSession` deserialization so multi-container launches never
+        suffer concurrent builder or deserialization memory spikes.
+        """
+        configured = (self._model_name or "").strip()
+        if configured.endswith(".engine") and os.path.isfile(configured):
+            vocab = self._read_vocab(
+                os.path.join(os.path.dirname(configured), "vocab.json")
+            )
+            log.info(f"[vop] loading configured engine: {configured}")
+            return session_cls(configured), vocab, {"engine_path": configured}
+
+        from utils.model_downloader import (
+            VOP_MODEL_BUNDLES,
+            ensure_vop_model,
+            require_models_subpath,
+            select_bundle_family,
+        )
+        from utils.model_progress import fetch_status
+
+        key = select_bundle_family(VOP_MODEL_BUNDLES)
+        entry = VOP_MODEL_BUNDLES[key]
+        files = entry["files"]
+
+        # Prebuilt `.engine` bundle (e.g. JP5.11): preserve existing path.
+        if any(name.endswith(".engine") for name in files):
+            engine_path, vocab = self._resolve_engine()
+            log.info(f"[vop] loading prebuilt engine: {engine_path}")
+            return session_cls(engine_path), vocab, {"engine_path": engine_path}
+
+        onnx_items = [(n, m) for n, m in files.items() if n.endswith(".onnx")]
+        if not onnx_items:
+            raise RuntimeError(
+                f"VOP_MODEL_BUNDLES[{key!r}] contains neither .engine nor .onnx: "
+                f"{sorted(files)}"
+            )
+
+        onnx_name, onnx_meta = onnx_items[0]
+        onnx_sha256 = onnx_meta["sha256"]
+        onnx_sha12 = onnx_sha256[:12]
+
+        from utils.tensorrt_runtime import tensorrt_version
+        from utils.trt_onnx_builder import (
+            meta_path_for,
+            sha256_file,
+            validate_engine_cache,
+        )
+
+        trt_ver = tensorrt_version()
+        trt_tag = re.sub(r"[^0-9A-Za-z._-]+", "_", trt_ver).strip("_") or "unknown"
+        engine_filename = f"detector_{onnx_sha12}_trt{trt_tag}.engine"
+
+        model_dir = require_models_subpath(
+            os.environ.get("VOP_MODEL_DIR", "/models/vop")
+        )
+        os.makedirs(model_dir, exist_ok=True)
+        shared_dir = self._resolve_trt_cache_dir(onnx_sha12, model_dir)
+        shared_engine = os.path.join(shared_dir, engine_filename)
+        shared_vocab = os.path.join(shared_dir, "vocab.json")
+        local_engine = os.path.join(model_dir, engine_filename)
+        lock_path = os.path.join(shared_dir, "build.lock")
+
+        progress_cb, _ = fetch_status(
+            lambda text: setattr(self, "_model_load_status", text), "vop-e864"
+        )
+
+        with open(lock_path, "a+b") as lock_file:
+            if fcntl is not None:
+                log.info(f"[vop] acquiring TRT build/load lock: {lock_path}")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                meta = validate_engine_cache(
+                    shared_engine, onnx_sha256, trt_ver, verify_sha256=True
+                )
+                if meta is None:
+                    log.info(
+                        "[vop] TRT cache miss in %s (onnx=%s, trt=%s); "
+                        "leader downloading ONNX and building engine",
+                        shared_dir, onnx_sha12, trt_ver,
+                    )
+                    paths = ensure_vop_model(
+                        model_dir, family=key, progress_cb=progress_cb
+                    )
+                    onnx_path = paths[onnx_name]
+                    vocab_path = paths.get("vocab.json")
+                    if (
+                        vocab_path
+                        and os.path.isfile(vocab_path)
+                        and os.path.abspath(vocab_path) != os.path.abspath(shared_vocab)
+                    ):
+                        vocab_meta = files.get("vocab.json") or {}
+                        self._copy_file_atomic(
+                            vocab_path, shared_vocab, vocab_meta.get("sha256")
+                        )
+
+                    self._model_load_status = "正在构建 TensorRT 引擎 …"
+                    self._run_trt_onnx_builder(onnx_path, shared_engine, onnx_sha256)
+                    meta = validate_engine_cache(
+                        shared_engine, onnx_sha256, trt_ver, verify_sha256=True
+                    )
+                    if meta is None:
+                        raise RuntimeError(
+                            f"built TRT engine failed cache validation: {shared_engine}"
+                        )
+                    # Free container-local ONNX (~112 MB) once the engine is verified.
+                    if os.path.isfile(onnx_path):
+                        try:
+                            os.unlink(onnx_path)
+                            log.info(f"[vop] removed temporary ONNX after verified build: {onnx_path}")
+                        except OSError as exc:
+                            log.warning(f"[vop] could not remove temporary ONNX {onnx_path}: {exc}")
+                else:
+                    log.info(
+                        "[vop] follower reusing verified TRT engine cache %s "
+                        "(sha256=%s, skipping ONNX download & build)",
+                        shared_engine, meta["engine_sha256"][:12],
+                    )
+                    vocab_path = self._ensure_local_vocab(
+                        key, entry, model_dir, shared_vocab
+                    )
+
+                # Copy shared engine to container-local model_dir if distinct.
+                if os.path.abspath(shared_engine) != os.path.abspath(local_engine):
+                    need_copy = True
+                    if os.path.isfile(local_engine):
+                        try:
+                            sz, sha = sha256_file(local_engine)
+                            if sz == meta["engine_bytes"] and sha == meta["engine_sha256"]:
+                                need_copy = False
+                        except OSError:
+                            need_copy = True
+                    if need_copy:
+                        self._copy_file_atomic(
+                            shared_engine, local_engine, meta["engine_sha256"]
+                        )
+                    shared_meta_file = meta_path_for(shared_engine)
+                    if os.path.isfile(shared_meta_file):
+                        self._copy_file_atomic(
+                            shared_meta_file, meta_path_for(local_engine)
+                        )
+
+                # Deserialize inside the shared lock to avoid simultaneous
+                # multi-container CUDA deserialization memory spikes.
+                log.info(f"[vop] deserializing engine (serialized): {local_engine}")
+                session = session_cls(local_engine)
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+        vocab = self._read_vocab(vocab_path)
+        provenance = {
+            "onnx_sha256": onnx_sha256,
+            "engine_path": local_engine,
+            "engine_sha256": meta["engine_sha256"],
+            "trt_version": trt_ver,
+        }
+        return session, vocab, provenance
 
     def _resolve_engine(self) -> tuple[str, list[str]]:
         """Return (engine path, frozen vocabulary) for the configured model.

@@ -671,3 +671,194 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     published = json.loads(node.publishers[0].messages[-1])
     assert published["count"] == result["count"]
     assert "latency_ms" in published
+
+
+# ── e864 threshold & serial ONNX->TRT cache tests ────────────────────────────
+
+def test_default_confidence_is_023_everywhere():
+    """Config YAML, tool configSchema, and plugin fallback must all default to 0.23."""
+    import pathlib
+    import yaml
+
+    schema_default = vop_plugin.TOOLS[0]["configSchema"]["properties"]["confidence"]["default"]
+    assert schema_default == pytest.approx(0.23)
+
+    plugin, _ = _plugin(cfg={})
+    assert plugin._confidence == pytest.approx(0.23)
+
+    cfg_path = pathlib.Path(__file__).resolve().parents[1] / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.23)
+
+
+def test_confidence_threshold_applies_before_rounding(tmp_path):
+    """Score 0.229 must be dropped at conf=0.23 even though round(0.229, 2) == 0.23."""
+    rows = [
+        [10.0, 10.0, 40.0, 40.0, 0.229, 0],
+        [50.0, 10.0, 80.0, 40.0, 0.230, 1],
+        [90.0, 10.0, 120.0, 40.0, 0.231, 2],
+    ]
+    plugin, executor = _photo_plugin(tmp_path, rows=rows)
+    assert plugin._confidence == pytest.approx(0.23)
+
+    # One-shot path
+    res = plugin.dispatch("vop", {
+        "action": "recognize_by_photo", "image_path": _write_frame(tmp_path)
+    })
+    assert res["ok"] is True
+    assert res["count"] == 2
+    assert [o["name"] for o in res["objects"]] == ["door", "forklift"]
+    assert [o["confidence"] for o in res["objects"]] == [0.23, 0.23]
+
+    # Stream path
+    node = _node_with(plugin, executor)
+    node._image_cb(_FakeCompressedImage(frame_bytes(200, 100)))
+    pub = node.publishers[0]
+    assert _wait_until(lambda: bool(pub.messages))
+    payload = json.loads(pub.messages[0])
+    assert payload["count"] == 2
+    assert [o["name"] for o in payload["objects"]] == ["door", "forklift"]
+
+
+def test_serial_shared_cache_leader_builds_once_and_followers_reuse(tmp_path, monkeypatch):
+    """Multi-container launch sharing /dev/shm must download & build ONNX exactly once,
+    reuse the verified engine on followers, and serialize VisionEngineSession loading."""
+    import hashlib
+    import time
+    from utils import model_downloader as md
+    from utils import tensorrt_runtime as trt_rt
+    from utils import trt_onnx_builder as builder_mod
+
+    onnx_bytes = b"fake-e864-onnx-payload-bytes"
+    onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
+    vocab_bytes = json.dumps(["person", "door", "forklift"]).encode("utf-8")
+    vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
+    fake_engine_bytes = b"serialized-trt-10.4-engine-payload"
+    fake_engine_sha = hashlib.sha256(fake_engine_bytes).hexdigest()
+
+    fake_bundles = {
+        "jp61": {
+            "base_url": "http://172.28.4.81:34567/test/bundle",
+            "files": {
+                "detector.onnx": {"size": len(onnx_bytes), "sha256": onnx_sha},
+                "vocab.json": {"size": len(vocab_bytes), "sha256": vocab_sha},
+            },
+        }
+    }
+
+    shared_cache = tmp_path / "shm_cache"
+    monkeypatch.setattr(md, "VOP_MODEL_BUNDLES", fake_bundles)
+    monkeypatch.setattr(md, "select_bundle_family", lambda bundles, family=None: "jp61")
+    monkeypatch.setattr(md, "require_models_subpath", lambda path: str(path))
+    monkeypatch.setattr(trt_rt, "tensorrt_version", lambda: "10.4.0.26")
+    monkeypatch.setenv("VOP_TRT_CACHE_DIR", str(shared_cache))
+
+    download_calls = []
+    build_calls = []
+    active_deser = 0
+    max_concurrent_deser = 0
+    deser_lock = threading.Lock()
+    deser_paths = []
+
+    def fake_ensure_vop_model(model_dir, family=None, progress_cb=None):
+        download_calls.append(model_dir)
+        os.makedirs(model_dir, exist_ok=True)
+        onnx_p = os.path.join(model_dir, "detector.onnx")
+        vocab_p = os.path.join(model_dir, "vocab.json")
+        with open(onnx_p, "wb") as f:
+            f.write(onnx_bytes)
+        with open(vocab_p, "wb") as f:
+            f.write(vocab_bytes)
+        return {"detector.onnx": onnx_p, "vocab.json": vocab_p}
+
+    def fake_run_builder(onnx_path, engine_path, expected_sha):
+        build_calls.append((onnx_path, engine_path, expected_sha))
+        assert expected_sha == onnx_sha
+        time.sleep(0.05)  # widen race window for followers
+        os.makedirs(os.path.dirname(engine_path), exist_ok=True)
+        with open(engine_path, "wb") as f:
+            f.write(fake_engine_bytes)
+        meta = {
+            "onnx_sha256": onnx_sha,
+            "onnx_bytes": len(onnx_bytes),
+            "trt_version": "10.4.0.26",
+            "engine_sha256": fake_engine_sha,
+            "engine_bytes": len(fake_engine_bytes),
+            "fp16": True,
+        }
+        with open(builder_mod.meta_path_for(engine_path), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+
+    class _FakeSession:
+        def __init__(self, path):
+            nonlocal active_deser, max_concurrent_deser
+            with deser_lock:
+                active_deser += 1
+                max_concurrent_deser = max(max_concurrent_deser, active_deser)
+                deser_paths.append(path)
+            try:
+                time.sleep(0.03)
+                assert open(path, "rb").read() == fake_engine_bytes
+            finally:
+                with deser_lock:
+                    active_deser -= 1
+
+        @property
+        def input_size(self):
+            return (768, 768)
+
+        def class_names(self):
+            return []
+
+    monkeypatch.setattr(md, "ensure_vop_model", fake_ensure_vop_model)
+    monkeypatch.setattr(
+        vop_plugin.VideoObjectPerceptionPlugin, "_run_trt_onnx_builder",
+        staticmethod(fake_run_builder),
+    )
+
+    import os
+    n_containers = 4
+    barrier = threading.Barrier(n_containers)
+    results = []
+    errors = []
+
+    shared_local = str(tmp_path / "models_vop")
+    monkeypatch.setenv("VOP_MODEL_DIR", shared_local)
+
+    def _concurrent_worker(_idx):
+        try:
+            plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+            barrier.wait()
+            sess, vocab, prov = plugin._load_engine_session(_FakeSession)
+            results.append((sess, vocab, prov))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_concurrent_worker, args=(i,)) for i in range(n_containers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors, f"worker errors: {errors}"
+    assert len(results) == n_containers
+    assert len(download_calls) == 1, f"expected 1 ONNX download, got {len(download_calls)}"
+    assert len(build_calls) == 1, f"expected 1 TRT build, got {len(build_calls)}"
+    assert max_concurrent_deser == 1, f"deserialization was not serialized (max={max_concurrent_deser})"
+    assert not os.path.exists(os.path.join(shared_local, "detector.onnx")), "temporary ONNX was not cleaned up"
+    for _sess, vocab, prov in results:
+        assert vocab == ["person", "door", "forklift"]
+        assert prov["onnx_sha256"] == onnx_sha
+        assert prov["engine_sha256"] == fake_engine_sha
+
+    # Now simulate a separate follower container with a fresh local model_dir
+    # joining after the leader already populated /dev/shm cache.
+    follower_dir = str(tmp_path / "follower_container_models")
+    monkeypatch.setenv("VOP_MODEL_DIR", follower_dir)
+    follower = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    _sess, vocab, prov = follower._load_engine_session(_FakeSession)
+    assert len(download_calls) == 1  # still 1 — follower skipped ONNX download
+    assert len(build_calls) == 1     # still 1 — follower skipped TRT build
+    assert vocab == ["person", "door", "forklift"]
+    assert os.path.dirname(prov["engine_path"]) == follower_dir
+    assert open(prov["engine_path"], "rb").read() == fake_engine_bytes
