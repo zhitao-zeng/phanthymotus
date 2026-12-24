@@ -1533,3 +1533,652 @@ def test_cv2_set_num_threads_defaults_to_1_and_respects_env_override_threadsafe(
     monkeypatch.setenv("VOP_CV2_NUM_THREADS", "2")
     assert vop_plugin._configure_cv2_threads(fake_cv2) == 2
     assert calls == [1, 2]
+
+
+# ── Startup retry, download verification & 10-way lock-relay hardening ───────
+
+def test_bg_start_retries_transient_download_errors_keeps_loading_and_cleans_temps(
+    tmp_path, monkeypatch
+):
+    """Transient ONNX/vocab download failures on attempts 1-2 clean dirty temp
+    files, keep state='loading' (never 'error'), and converge to 'running'."""
+    import os
+    from utils import model_downloader as md
+
+    cache_dir = tmp_path / "shm_retry_dl"
+    local_dir = tmp_path / "models_retry_dl"
+    state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(local_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "4")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0.02")
+
+    orig_ensure = md.ensure_vop_model
+    dl_attempts = 0
+    observed_states = []
+
+    def _flaky_ensure(model_dir, family=None, progress_cb=None):
+        nonlocal dl_attempts
+        dl_attempts += 1
+        os.makedirs(model_dir, exist_ok=True)
+        if dl_attempts <= 2:
+            # Leave dirty temp + corrupt partial file to verify cleanup before retry.
+            (tmp_path / "models_retry_dl" / f"detector.onnx.tmp.123.{dl_attempts}").write_bytes(b"part")
+            (tmp_path / "models_retry_dl" / "detector.onnx").write_bytes(b"corrupt-partial")
+            observed_states.append(plugin.dispatch("vop", {"action": "info"})["state"])
+            raise OSError(f"transient network reset #{dl_attempts}")
+        return orig_ensure(model_dir, family=family, progress_cb=progress_cb)
+
+    monkeypatch.setattr(md, "ensure_vop_model", _flaky_ensure)
+    import plugins.vision_runtime as vr
+    monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
+
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    reply = plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    assert reply["state"] == "loading"
+
+    assert _wait_until(
+        lambda: plugin.dispatch("vop", {"action": "info"})["state"] == "running",
+        timeout=5.0,
+    )
+    assert dl_attempts == 3
+    assert state["builds"] == 1
+    assert state["desers"] == 1
+    assert observed_states == ["loading", "loading"]
+    assert plugin._model_load_error is None
+    assert not [f for f in os.listdir(local_dir) if ".tmp." in f or f.endswith(".onnx")]
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_corrupt_sha256_download_cleaned_and_retried_in_downloader_and_vop(
+    tmp_path, monkeypatch
+):
+    """Both model_downloader._fetch_pinned_file (per-attempt temp + atomic replace)
+    and vop.py leader verification reject corrupt/SHA-256-mismatched downloads,
+    unlink temp & corrupt targets, and succeed cleanly on retry."""
+    import hashlib
+    import io
+    import os
+    from utils import model_downloader as md
+
+    # Part A: _fetch_pinned_file writes unique per-attempt tmp, verifies SHA256,
+    # unlinks tmp & corrupt target on mismatch, and atomically replaces on success.
+    good_bytes = b"verified-model-payload-1234567890"
+    good_meta = {
+        "size": len(good_bytes),
+        "sha256": hashlib.sha256(good_bytes).hexdigest(),
+    }
+    dest = tmp_path / "pinned.onnx"
+    dest.write_bytes(b"stale-corrupt-existing-file")
+
+    monkeypatch.setattr(md.time, "sleep", lambda _s: None)
+    fetch_calls = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    def _flaky_open_url(url, *, timeout=120):
+        fetch_calls.append(url)
+        if len(fetch_calls) == 1:
+            # Same length, wrong SHA-256
+            return _FakeResp(b"X" * len(good_bytes))
+        return _FakeResp(good_bytes)
+
+    monkeypatch.setattr(md, "_open_url", _flaky_open_url)
+    md._fetch_pinned_file("vop/jp61", "http://example.invalid/pinned.onnx", str(dest), good_meta)
+    assert len(fetch_calls) == 2
+    assert dest.read_bytes() == good_bytes
+    assert not [f for f in os.listdir(tmp_path) if ".tmp." in f]
+
+    # Part B: vop.py catches corrupt ONNX returned by ensure_vop_model, unlinks it,
+    # and succeeds cleanly on the retry attempt.
+    cache_dir = tmp_path / "shm_corrupt_dl"
+    local_dir = tmp_path / "models_corrupt_dl"
+    state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(local_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    orig_ensure = md.ensure_vop_model
+    vop_dl_attempts = 0
+
+    def _corrupt_once_ensure(model_dir, family=None, progress_cb=None):
+        nonlocal vop_dl_attempts
+        vop_dl_attempts += 1
+        paths = orig_ensure(model_dir, family=family, progress_cb=progress_cb)
+        if vop_dl_attempts == 1:
+            with open(paths["detector.onnx"], "wb") as handle:
+                handle.write(b"corrupted-onnx-bytes")
+        return paths
+
+    monkeypatch.setattr(md, "ensure_vop_model", _corrupt_once_ensure)
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    sess, vocab, _prov = plugin._load_engine_session(fake_session_cls)
+    assert sess is not None
+    assert vocab == ["person", "chair"]
+    assert vop_dl_attempts == 2
+    assert state["builds"] == 1
+    assert not os.path.exists(local_dir / "detector.onnx")
+
+
+def test_leader_failure_cleans_dirty_artifacts_and_relays_lock_to_follower(
+    tmp_path, monkeypatch
+):
+    """Leader A fails on attempt 1, cleans dirty temp/partial files, releases
+    build.lock BEFORE backoff sleep; Follower B immediately acquires the same
+    build.lock inode, builds & publishes the valid engine; Leader A wakes on
+    attempt 2, hits B's verified cache with zero duplicate build, zero 'error'
+    state, and exact loader accounting."""
+    import os
+    import shutil
+    import tempfile
+    from utils import model_downloader as md
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_relay_")
+    try:
+        state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0.15")
+
+        orig_builder = vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder
+        leader_failed_ev = threading.Event()
+        follower_built_ev = threading.Event()
+        leader_entered_build = threading.Event()
+        build_attempts = []
+        build_lock_inodes = []
+
+        def _relay_builder(onnx_path, engine_path, expected_sha):
+            build_lock_inodes.append(os.stat(os.path.join(shm_dir, "build.lock")).st_ino)
+            build_attempts.append(threading.current_thread().name)
+            if len(build_attempts) == 1:
+                leader_entered_build.set()
+                # Simulate dirty partial engine + temp files left by failed build.
+                with open(engine_path, "wb") as f:
+                    f.write(b"partial-dirty-engine")
+                with open(f"{engine_path}.tmp.9999", "wb") as f:
+                    f.write(b"dirty-tmp")
+                with open(os.path.join(shm_dir, f".{os.path.basename(engine_path)}.tmp.9999"), "wb") as f:
+                    f.write(b"dirty-hidden-tmp")
+                leader_failed_ev.set()
+                raise RuntimeError("transient leader TRT build failure")
+            # Follower B must see clean cache dir with zero dirty temp files!
+            leftovers = [f for f in os.listdir(shm_dir) if ".tmp." in f or f.endswith(".engine")]
+            assert leftovers == [], f"dirty files left by failed leader: {leftovers}"
+            orig_builder(onnx_path, engine_path, expected_sha)
+            follower_built_ev.set()
+
+        monkeypatch.setattr(
+            vop_plugin.VideoObjectPerceptionPlugin,
+            "_run_trt_onnx_builder",
+            staticmethod(_relay_builder),
+        )
+        import plugins.vision_runtime as vr
+        monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
+
+        dir_a = str(tmp_path / "container_a")
+        dir_b = str(tmp_path / "container_b")
+        monkeypatch.setenv("VOP_MODEL_DIR", dir_a)
+
+        plugin_a = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        plugin_b = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+
+        results = {}
+        errors = []
+        a_states = []
+
+        def _run_a():
+            try:
+                plugin_a._model_loading = True
+                results["a"] = plugin_a._load_engine_session(fake_session_cls)
+                plugin_a._model_loading = False
+            except Exception as exc:
+                errors.append(("a", exc))
+
+        def _run_b():
+            try:
+                assert leader_entered_build.wait(timeout=5.0)
+                # Ensure B runs while A is in backoff sleep after releasing build.lock.
+                results["b"] = plugin_b._load_engine_session(fake_session_cls)
+            except Exception as exc:
+                errors.append(("b", exc))
+
+        ta = threading.Thread(target=_run_a, name="container_A")
+        tb = threading.Thread(target=_run_b, name="container_B")
+        ta.start()
+        tb.start()
+
+        assert leader_failed_ev.wait(timeout=5.0)
+        # While A is retrying/backing off, info() stays 'loading', never 'error'.
+        a_states.append(plugin_a.dispatch("vop", {"action": "info"})["state"])
+        assert follower_built_ev.wait(timeout=5.0)
+
+        ta.join(timeout=10.0)
+        tb.join(timeout=10.0)
+        assert not errors, f"relay errors: {errors}"
+        assert "a" in results and "b" in results
+        assert a_states == ["loading"]
+        assert plugin_a._model_load_error is None
+        # Exactly 1 failed leader attempt + 1 successful follower build (zero duplicate build).
+        assert len(build_attempts) == 2
+        assert state["builds"] == 1
+        assert state["desers"] == 2
+        # build.lock inode never changed!
+        final_ino = os.stat(os.path.join(shm_dir, "build.lock")).st_ino
+        assert set(build_lock_inodes) == {final_ino}
+
+        engine_path = results["b"][2]["engine_path"]
+        loaders_data = json.loads(
+            open(plugin_a._loaders_path_for(engine_path), encoding="utf-8").read()
+        )
+        assert {r["loader_id"] for r in loaders_data["loaders"]} == {
+            plugin_a._loader_id,
+            plugin_b._loader_id,
+        }
+        assert not [f for f in os.listdir(shm_dir) if ".tmp." in f]
+        assert not os.path.exists(os.path.join(dir_a, "detector.onnx"))
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_follower_transient_deserialize_failure_preserves_valid_shared_engine_and_exact_loaders(
+    tmp_path, monkeypatch
+):
+    """When a follower hits a transient CUDA/TRT deserialize error on a verified
+    healthy shared .engine, the shared .engine MUST NOT be deleted, no rebuild
+    occurs, failed attempts do not increment .loaders.json, and retry succeeds
+    with exact single loader accounting."""
+    import os
+    import shutil
+    import tempfile
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_deser_ok_")
+    try:
+        state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "models_deser_ok"))
+
+        # Leader builds and loads cleanly.
+        leader = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        _, _, leader_prov = leader._load_engine_session(fake_session_cls)
+        engine_path = leader_prov["engine_path"]
+        assert state["builds"] == 1
+
+        # Follower fails deserialize once on the valid shared engine, then succeeds.
+        follower_calls = 0
+
+        class _FlakyFollowerSession(fake_session_cls):
+            def __init__(self, path):
+                nonlocal follower_calls
+                follower_calls += 1
+                if follower_calls == 1:
+                    raise RuntimeError("transient CUDA context init hiccup")
+                super().__init__(path)
+
+        follower = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        sess, vocab, prov = follower._load_engine_session(_FlakyFollowerSession)
+        assert sess is not None
+        assert vocab == ["person", "chair"]
+        assert follower_calls == 2
+        assert state["builds"] == 1, "healthy shared engine must NOT be deleted or rebuilt"
+        assert os.path.isfile(engine_path)
+        assert prov["shm_cleaned"] is False
+
+        loaders_data = json.loads(
+            open(follower._loaders_path_for(engine_path), encoding="utf-8").read()
+        )
+        loader_ids = [r["loader_id"] for r in loaders_data["loaders"]]
+        assert len(loader_ids) == 2
+        assert set(loader_ids) == {leader._loader_id, follower._loader_id}
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_corrupt_cached_engine_purged_under_lock_loaders_reset_and_rebuilt(
+    tmp_path, monkeypatch
+):
+    """A corrupt cached .engine (SHA-256 mismatch) — both detected at deserialize
+    and detected up-front — is purged under build.lock along with .meta.json and
+    .loaders.json, then cleanly rebuilt on retry."""
+    import os
+    import shutil
+    import tempfile
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_corrupt_eng_")
+    try:
+        state, fake_session_cls, builder_mod = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "models_corrupt_eng"))
+
+        # Initial leader build populates cache + .loaders.json (1 entry).
+        p1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        _, _, prov1 = p1._load_engine_session(fake_session_cls)
+        engine_path = prov1["engine_path"]
+        loaders_path = p1._loaders_path_for(engine_path)
+        assert os.path.isfile(loaders_path)
+        assert state["builds"] == 1
+
+        # Case A: Corruption happens right before deserialize (cache passes initial
+        # check, file becomes corrupt during deserialize -> deserialize fails ->
+        # re-verify catches SHA-256 mismatch -> purges corrupt engine + meta +
+        # loaders under lock -> attempt 2 cleanly rebuilds!).
+        corrupt_injected = {"done": False}
+
+        class _CorruptingOnceSession(fake_session_cls):
+            def __init__(self, path):
+                if not corrupt_injected["done"]:
+                    corrupt_injected["done"] = True
+                    with open(path, "wb") as f:
+                        f.write(b"corrupted-truncated-engine")
+                    raise RuntimeError("TRT deserialize failed on corrupt plan")
+                super().__init__(path)
+
+        p2 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        sess2, _vocab2, prov2 = p2._load_engine_session(_CorruptingOnceSession)
+        assert sess2 is not None
+        assert state["builds"] == 2
+        assert os.path.isfile(engine_path)
+        assert os.path.isfile(builder_mod.meta_path_for(engine_path))
+        # .loaders.json was reset on purge, so only p2 is recorded after rebuild!
+        loaders_after = json.loads(open(loaders_path, encoding="utf-8").read())
+        assert [r["loader_id"] for r in loaders_after["loaders"]] == [p2._loader_id]
+
+        # Case B: Pre-existing corrupt .engine on disk before container arrives ->
+        # purged up-front under build.lock and rebuilt cleanly on attempt 1.
+        with open(engine_path, "wb") as f:
+            f.write(b"X" * len(b"serialized-trt-engine-payload-xyz"))
+        p3 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        sess3, _vocab3, _prov3 = p3._load_engine_session(fake_session_cls)
+        assert sess3 is not None
+        assert state["builds"] == 3
+        loaders_final = json.loads(open(loaders_path, encoding="utf-8").read())
+        assert [r["loader_id"] for r in loaders_final["loaders"]] == [p3._loader_id]
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_exhausted_retry_budget_latches_error_and_stop_cancels_backoff_promptly(
+    tmp_path, monkeypatch
+):
+    """Exhausted retries latch self._model_load_error with attempt count, stage,
+    and root-cause message; stop() during backoff cancels promptly without hanging."""
+    import time
+    from utils import model_downloader as md
+
+    cache_dir = tmp_path / "shm_exhaust"
+    local_dir = tmp_path / "models_exhaust"
+    _state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(local_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "3")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    attempts = 0
+
+    def _always_fail_dl(model_dir, family=None, progress_cb=None):
+        nonlocal attempts
+        attempts += 1
+        raise OSError("persistent upstream 503 outage")
+
+    monkeypatch.setattr(md, "ensure_vop_model", _always_fail_dl)
+    import plugins.vision_runtime as vr
+    monkeypatch.setattr(vr, "VisionEngineSession", fake_session_cls)
+
+    p_err = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    assert p_err.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})["state"] == "loading"
+    assert _wait_until(
+        lambda: p_err.dispatch("vop", {"action": "info"})["state"] == "error",
+        timeout=5.0,
+    )
+    assert attempts == 3
+    err_info = p_err.dispatch("vop", {"action": "info"})
+    assert "3/3" in err_info["desc"]
+    assert "stage=download" in err_info["desc"]
+    assert "persistent upstream 503 outage" in err_info["desc"]
+
+    # Now verify stop() cancels a long (30s) backoff sleep in < 1.0s!
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "4")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "30.0")
+    first_fail_ev = threading.Event()
+    cancel_attempts = 0
+
+    def _fail_and_signal(model_dir, family=None, progress_cb=None):
+        nonlocal cancel_attempts
+        cancel_attempts += 1
+        first_fail_ev.set()
+        raise OSError("transient link drop before long sleep")
+
+    monkeypatch.setattr(md, "ensure_vop_model", _fail_and_signal)
+    p_cancel = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    assert p_cancel.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})["state"] == "loading"
+    assert first_fail_ev.wait(timeout=5.0)
+    # Give _bg_start a tiny moment to enter Event.wait(30.0)
+    time.sleep(0.05)
+
+    t0 = time.monotonic()
+    p_cancel.dispatch("vop", {"action": "stop"})
+    assert _wait_until(lambda: not p_cancel._model_loading, timeout=2.0)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"stop() took too long to cancel backoff: {elapsed:.2f}s"
+    assert cancel_attempts == 1
+    assert p_cancel._model_load_error is None
+    assert p_cancel.dispatch("vop", {"action": "info"})["state"] == "idle"
+    assert p_cancel._nodes == {}
+
+
+def test_ten_way_concurrent_lock_relay_stress_with_injected_failures(
+    tmp_path, monkeypatch
+):
+    """10 concurrent containers sharing /dev/shm with injected transient leader
+    download failure + transient follower deserialize failure all converge to
+    ready with 0 deadlocks, 0 dirty files, 1 build, 10 independent sessions,
+    and exact 10/10 loader cleanup."""
+    import os
+    import shutil
+    import tempfile
+    from utils import model_downloader as md
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_stress10_")
+    try:
+        state, fake_session_cls, builder_mod = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "4")
+        monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0.02")
+
+        orig_ensure = md.ensure_vop_model
+        inject_lock = threading.Lock()
+        dl_failed_once = {"done": False}
+        deser_failed_once = {"done": False}
+
+        def _flaky_leader_dl(model_dir, family=None, progress_cb=None):
+            with inject_lock:
+                should_fail = not dl_failed_once["done"]
+                if should_fail:
+                    dl_failed_once["done"] = True
+            if should_fail:
+                os.makedirs(model_dir, exist_ok=True)
+                with open(os.path.join(model_dir, "detector.onnx.tmp.inject"), "wb") as f:
+                    f.write(b"partial-leader-dl")
+                raise OSError("injected leader download hiccup")
+            return orig_ensure(model_dir, family=family, progress_cb=progress_cb)
+
+        class _FlakyOnceDeserSession(fake_session_cls):
+            def __init__(self, path):
+                with inject_lock:
+                    # Inject failure on the 3rd container deserialize (a follower).
+                    should_fail = (state["desers"] >= 2) and (not deser_failed_once["done"])
+                    if should_fail:
+                        deser_failed_once["done"] = True
+                if should_fail:
+                    raise RuntimeError("injected follower transient CUDA deser hiccup")
+                super().__init__(path)
+
+        monkeypatch.setattr(md, "ensure_vop_model", _flaky_leader_dl)
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "models_stress10"))
+
+        n_containers = 10
+        barrier = threading.Barrier(n_containers)
+        results = []
+        errors = []
+        res_lock = threading.Lock()
+
+        def _worker(idx):
+            try:
+                plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+                barrier.wait()
+                sess, vocab, prov = plugin._load_engine_session(_FlakyOnceDeserSession)
+                with res_lock:
+                    results.append((idx, sess, vocab, prov))
+            except Exception as exc:
+                with res_lock:
+                    errors.append((idx, exc))
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_containers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+
+        assert not errors, f"stress worker errors: {errors}"
+        assert len(results) == n_containers
+        assert dl_failed_once["done"] is True
+        assert deser_failed_once["done"] is True
+        assert len({id(sess) for _, sess, _, _ in results}) == n_containers
+        assert state["builds"] == 1
+        assert state["desers"] == n_containers
+        cleaned_flags = [prov["shm_cleaned"] for _, _, _, prov in results]
+        assert cleaned_flags.count(True) == 1
+        engine_path = results[0][3]["engine_path"]
+        assert not os.path.exists(engine_path)
+        assert not os.path.exists(builder_mod.meta_path_for(engine_path))
+        assert not os.path.exists(vop_plugin.VideoObjectPerceptionPlugin._loaders_path_for(engine_path))
+        assert os.path.isfile(os.path.join(shm_dir, "build.lock"))
+        assert not [f for f in os.listdir(shm_dir) if ".tmp." in f]
+        assert not [f for f in os.listdir(tmp_path / "models_stress10") if ".tmp." in f]
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_prebuilt_engine_retries_download_corrupt_and_deserialize_with_zero_dev_shm(
+    tmp_path, monkeypatch
+):
+    """Prebuilt .engine path applies bounded retries across download failure,
+    corrupt .engine SHA-256 mismatch (purged & re-downloaded), and transient
+    deserialize failure on a verified healthy engine (preserved), while making
+    ZERO /dev/shm accesses."""
+    import hashlib
+    import os
+    from utils import model_downloader as md
+
+    good_engine = b"verified-prebuilt-jp511-engine-bytes"
+    good_vocab = json.dumps(["person", "door"]).encode("utf-8")
+    fake_bundles = {
+        "jp511": {
+            "base_url": "http://example.invalid/prebuilt",
+            "files": {
+                "yoloe-26s-seg.engine": {
+                    "size": len(good_engine),
+                    "sha256": hashlib.sha256(good_engine).hexdigest(),
+                },
+                "vocab.json": {
+                    "size": len(good_vocab),
+                    "sha256": hashlib.sha256(good_vocab).hexdigest(),
+                },
+            },
+        }
+    }
+
+    model_dir = tmp_path / "prebuilt_retry_models"
+    lock_dir = tmp_path / "prebuilt_retry_locks"
+    monkeypatch.setattr(md, "VOP_MODEL_BUNDLES", fake_bundles)
+    monkeypatch.setattr(md, "select_bundle_family", lambda bundles, family=None: "jp511")
+    monkeypatch.setenv("VOP_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("VOP_TRT_LOAD_LOCK_DIR", str(lock_dir))
+    monkeypatch.setenv("VOP_STARTUP_RETRY_MAX", "5")
+    monkeypatch.setenv("VOP_STARTUP_RETRY_BASE_S", "0")
+
+    # Guarantee zero /dev/shm cache resolution on prebuilt path.
+    monkeypatch.setattr(
+        vop_plugin.VideoObjectPerceptionPlugin,
+        "_resolve_trt_cache_dir",
+        classmethod(lambda cls, *a, **k: (_ for _ in ()).throw(AssertionError("prebuilt must never use /dev/shm"))),
+    )
+
+    dl_calls = 0
+    deser_calls = 0
+    eng_existed_before_call = {}
+
+    def _fake_ensure_prebuilt(mdir, progress_cb=None):
+        nonlocal dl_calls
+        dl_calls += 1
+        os.makedirs(mdir, exist_ok=True)
+        eng_p = os.path.join(mdir, "yoloe-26s-seg.engine")
+        voc_p = os.path.join(mdir, "vocab.json")
+        eng_existed_before_call[dl_calls] = os.path.isfile(eng_p)
+        if dl_calls == 1:
+            # Attempt 1: transient download failure leaving dirty temp file
+            with open(f"{eng_p}.tmp.123", "wb") as f:
+                f.write(b"partial-prebuilt")
+            raise OSError("transient prebuilt download failure")
+        if dl_calls == 2:
+            # Attempt 2: corrupt engine bytes (SHA256 mismatch) -> must be purged on deserialize failure
+            with open(eng_p, "wb") as f:
+                f.write(b"corrupt-prebuilt-bytes")
+            with open(voc_p, "wb") as f:
+                f.write(good_vocab)
+            return {"yoloe-26s-seg.engine": eng_p, "vocab.json": voc_p}
+        # Attempt 3+: valid engine bytes (must be preserved on attempt 4!)
+        if not os.path.isfile(eng_p):
+            with open(eng_p, "wb") as f:
+                f.write(good_engine)
+        with open(voc_p, "wb") as f:
+            f.write(good_vocab)
+        return {"yoloe-26s-seg.engine": eng_p, "vocab.json": voc_p}
+
+    class _FlakyPrebuiltSession:
+        def __init__(self, path):
+            nonlocal deser_calls
+            deser_calls += 1
+            data = open(path, "rb").read()
+            if data != good_engine:
+                raise RuntimeError("corrupt prebuilt engine cannot deserialize")
+            if deser_calls == 2:
+                # Transient deserialize failure on a verified healthy engine:
+                # engine MUST NOT be deleted!
+                raise RuntimeError("transient CUDA deser hiccup on healthy prebuilt engine")
+            self.path = path
+
+    monkeypatch.setattr(md, "ensure_vop_model", _fake_ensure_prebuilt)
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    sess, vocab, prov = plugin._load_engine_session(_FlakyPrebuiltSession)
+
+    assert sess is not None
+    assert vocab == ["person", "door"]
+    assert dl_calls == 4  # called once per attempt (reused valid file on attempt 4)
+    assert deser_calls == 3  # attempt 2 (corrupt), attempt 3 (healthy transient), attempt 4 (ok)
+    assert eng_existed_before_call[3] is False, "corrupt prebuilt engine must be unlinked before attempt 3"
+    assert eng_existed_before_call[4] is True, "healthy prebuilt engine must NOT be deleted after transient deser failure"
+    assert prov["engine_path"] == str(model_dir / "yoloe-26s-seg.engine")
+    assert (model_dir / "yoloe-26s-seg.engine").read_bytes() == good_engine
+    assert not [f for f in os.listdir(model_dir) if ".tmp." in f]
+    lock_file = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(prov["engine_path"])
+    assert not lock_file.startswith("/dev/shm")
+    assert os.path.isfile(lock_file)

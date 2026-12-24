@@ -33,6 +33,7 @@ reports and what the engine can actually detect cannot drift apart.
 from __future__ import annotations
 
 import errno
+import gc
 import json
 import logging
 import os
@@ -203,6 +204,15 @@ def color_triple(h_mean: float, s_mean: float, v_mean: float) -> str:
 
 
 _COLOR_CHUNK_ROWS = 64
+_DEFAULT_STARTUP_RETRY_MAX = 4
+_DEFAULT_STARTUP_RETRY_BASE_S = 2.0
+_DEFAULT_STARTUP_RETRY_CAP_S = 15.0
+
+
+class _StartupCancelled(RuntimeError):
+    """Raised when stop() cancels an in-flight startup retry/backoff."""
+
+
 _cv2_threads_lock = threading.Lock()
 _cv2_threads_applied: Optional[tuple[int, int]] = None
 
@@ -782,6 +792,9 @@ class VideoObjectPerceptionPlugin:
         # cold start reports how far along it is instead of a fixed sentence.
         self._model_load_status = None
         self._model_lock = threading.Lock()
+        self._load_cancel_event = threading.Event()
+        self._pending_start_key: Optional[str] = None
+        self._active_loads = 0
         self._loader_id = (
             f"{os.getpid()}:{os.environ.get('MCP_PORT', '15720')}:{uuid.uuid4().hex[:12]}"
         )
@@ -1021,6 +1034,104 @@ class VideoObjectPerceptionPlugin:
         text = str(exc).lower()
         return "no space left on device" in text or "enospc" in text
 
+    @staticmethod
+    def _startup_retry_config() -> tuple[int, float, float]:
+        """Return (max_attempts, base_backoff_s, cap_backoff_s) from env."""
+        raw_max = os.environ.get("VOP_STARTUP_RETRY_MAX", "").strip()
+        try:
+            max_attempts = max(1, int(raw_max)) if raw_max else _DEFAULT_STARTUP_RETRY_MAX
+        except ValueError:
+            max_attempts = _DEFAULT_STARTUP_RETRY_MAX
+
+        raw_base = os.environ.get("VOP_STARTUP_RETRY_BASE_S", "").strip()
+        try:
+            base_s = max(0.0, float(raw_base)) if raw_base else _DEFAULT_STARTUP_RETRY_BASE_S
+        except ValueError:
+            base_s = _DEFAULT_STARTUP_RETRY_BASE_S
+
+        raw_cap = os.environ.get("VOP_STARTUP_RETRY_CAP_S", "").strip()
+        try:
+            cap_s = max(0.0, float(raw_cap)) if raw_cap else _DEFAULT_STARTUP_RETRY_CAP_S
+        except ValueError:
+            cap_s = _DEFAULT_STARTUP_RETRY_CAP_S
+        return max_attempts, base_s, cap_s
+
+    @staticmethod
+    def _startup_backoff_seconds(attempt: int, base_s: float, cap_s: float) -> float:
+        if base_s <= 0.0 or cap_s <= 0.0:
+            return 0.0
+        return min(cap_s, base_s * (2 ** max(0, attempt - 1)))
+
+    def _wait_retry_backoff(self, delay_s: float) -> None:
+        """Wait for exponential backoff while remaining immediately cancellable by stop()."""
+        if self._load_cancel_event.is_set():
+            raise _StartupCancelled("startup cancelled by stop()")
+        if delay_s > 0.0:
+            if self._load_cancel_event.wait(delay_s):
+                raise _StartupCancelled("startup cancelled during retry backoff")
+        elif self._load_cancel_event.is_set():
+            raise _StartupCancelled("startup cancelled by stop()")
+
+    @classmethod
+    def _cleanup_dirty_temp_files(
+        cls, directory: str, prefixes: tuple[str, ...] = ()
+    ) -> int:
+        """Remove partial/temp files in ``directory`` without ever touching lockfiles."""
+        if not directory or not os.path.isdir(directory):
+            return 0
+        removed = 0
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            return 0
+        for name in entries:
+            if name.endswith(".lock"):
+                continue
+            is_temp = ".tmp." in name or name.endswith(".tmp") or name.endswith(".part")
+            if not is_temp:
+                continue
+            if prefixes and not any(name.startswith(p) for p in prefixes):
+                continue
+            path = os.path.join(directory, name)
+            if os.path.isfile(path) and cls._unlink_quiet(path):
+                removed += 1
+        return removed
+
+    @classmethod
+    def _cleanup_corrupt_bundle_files(cls, directory: str, files: dict) -> None:
+        """Remove temp artifacts and any corrupt cached target files in ``directory``."""
+        from utils.model_downloader import _file_matches
+
+        if not directory or not os.path.isdir(directory):
+            return
+        prefixes: list[str] = []
+        for filename, meta in files.items():
+            base = os.path.basename(filename)
+            prefixes.extend((base, f".{base}"))
+            target = os.path.join(directory, filename)
+            if os.path.isfile(target) and not _file_matches(target, meta):
+                cls._unlink_quiet(target)
+        cls._cleanup_dirty_temp_files(directory, tuple(prefixes))
+
+    @classmethod
+    def _cleanup_engine_cache_artifacts(
+        cls, target_dir: str, target_engine: str
+    ) -> None:
+        """Purge corrupt/partial engine, metadata, loaders, and temp artifacts under lock.
+
+        Never unlinks ``build.lock`` so waiting containers keep sharing one inode.
+        """
+        from utils.trt_onnx_builder import meta_path_for
+
+        cls._unlink_quiet(target_engine)
+        cls._unlink_quiet(meta_path_for(target_engine))
+        cls._unlink_quiet(cls._loaders_path_for(target_engine))
+        engine_base = os.path.basename(target_engine)
+        cls._cleanup_dirty_temp_files(
+            target_dir,
+            prefixes=(engine_base, f".{engine_base}"),
+        )
+
     def _record_shm_loader_and_maybe_cleanup(
         self, shared_dir: str, shared_engine: str, engine_sha256: str
     ) -> bool:
@@ -1219,17 +1330,59 @@ class VideoObjectPerceptionPlugin:
                 continue
         raise OSError(f"no writable lock path available for prebuilt engine {engine_path}")
 
-    def _deserialize_serialized(self, session_cls, engine_path: str):
+    def _deserialize_serialized(
+        self,
+        session_cls,
+        engine_path: str,
+        *,
+        verify_meta: Optional[dict] = None,
+    ):
         """Deserialize a prebuilt/explicit .engine under a cross-container lock
-        so multi-container startups never hit concurrent CUDA load spikes."""
+        so multi-container startups never hit concurrent CUDA load spikes.
+
+        If deserialization fails and ``verify_meta`` is supplied, re-verifies
+        the engine file's size & SHA-256 under the lock: corrupt files are
+        unlinked for clean re-download while verified healthy files are kept
+        intact for other containers. Never unlinks ``load.lock``.
+        """
         lock_path = self._resolve_prebuilt_load_lock_path(engine_path)
         with open(lock_path, "a+b") as lock_file:
             if fcntl is not None:
                 log.info(f"[vop] acquiring TRT prebuilt load lock: {lock_path}")
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
+                if self._load_cancel_event.is_set():
+                    raise _StartupCancelled("startup cancelled before prebuilt deserialize")
                 log.info(f"[vop] deserializing prebuilt engine (serialized): {engine_path}")
-                return session_cls(engine_path)
+                session = None
+                try:
+                    session = session_cls(engine_path)
+                    return session
+                except Exception as deser_exc:
+                    if session is not None:
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                        session = None
+                    gc.collect()
+                    if verify_meta is not None:
+                        from utils.model_downloader import _file_matches
+
+                        if not _file_matches(engine_path, verify_meta):
+                            log.warning(
+                                "[vop] prebuilt engine %s failed integrity check after "
+                                "deserialize error (%s); unlinking corrupt engine for retry",
+                                engine_path, deser_exc,
+                            )
+                            self._unlink_quiet(engine_path)
+                        else:
+                            log.warning(
+                                "[vop] prebuilt deserialize failed on verified healthy "
+                                "engine %s (%s); keeping shared engine intact",
+                                engine_path, deser_exc,
+                            )
+                    raise
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -1239,7 +1392,7 @@ class VideoObjectPerceptionPlugin:
         from utils.trt_onnx_builder import sha256_file
 
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
         try:
             with open(src, "rb") as fin, open(tmp, "wb") as fout:
                 shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
@@ -1346,18 +1499,69 @@ class VideoObjectPerceptionPlugin:
         overlayfs copy), then releases ephemeral ``/dev/shm`` cache files once
         all expected loaders finish. Prebuilt ``.engine`` bundles also serialize
         deserialization and require no ``/dev/shm`` engine storage.
+
+        Transient startup errors (download, SHA-256 verification, TRT build, or
+        deserialize) are retried with bounded exponential backoff, releasing
+        cross-container locks before sleeping so healthy peers can relay the
+        build/cache cleanly.
         """
+        with self._nodes_lock:
+            self._active_loads += 1
+            if not self._model_loading and self._active_loads == 1:
+                self._load_cancel_event.clear()
+        try:
+            return self._load_engine_session_with_retries(session_cls)
+        finally:
+            with self._nodes_lock:
+                self._active_loads = max(0, self._active_loads - 1)
+
+    def _load_engine_session_with_retries(self, session_cls):
+        max_attempts, base_s, cap_s = self._startup_retry_config()
+        started_at = time.monotonic()
+
         configured = (self._model_name or "").strip()
         if configured.endswith(".engine") and os.path.isfile(configured):
-            vocab = self._read_vocab(
-                os.path.join(os.path.dirname(configured), "vocab.json")
-            )
-            log.info(f"[vop] loading configured engine: {configured}")
-            session = self._deserialize_serialized(session_cls, configured)
-            return session, vocab, {"engine_path": configured}
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, max_attempts + 1):
+                if self._load_cancel_event.is_set():
+                    raise _StartupCancelled("startup cancelled before configured engine load")
+                try:
+                    vocab = self._read_vocab(
+                        os.path.join(os.path.dirname(configured), "vocab.json")
+                    )
+                    log.info(f"[vop] loading configured engine: {configured}")
+                    session = self._deserialize_serialized(session_cls, configured)
+                    return session, vocab, {"engine_path": configured}
+                except _StartupCancelled:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    elapsed = time.monotonic() - started_at
+                    if attempt >= max_attempts:
+                        log.error(
+                            "[vop] startup failed after %d/%d attempts in %.2fs "
+                            "(stage=deserialize, path=%s): %s",
+                            attempt, max_attempts, elapsed, configured, exc,
+                        )
+                        raise RuntimeError(
+                            f"VOP startup failed after {attempt}/{max_attempts} attempts "
+                            f"in {elapsed:.1f}s (stage=deserialize): {exc}"
+                        ) from exc
+                    delay = self._startup_backoff_seconds(attempt, base_s, cap_s)
+                    self._model_load_status = (
+                        f"正在重试加载引擎 ({attempt + 1}/{max_attempts}) …"
+                    )
+                    log.warning(
+                        "[vop] configured engine deserialize failed on attempt %d/%d "
+                        "in %.2fs (%s); retrying in %.2fs",
+                        attempt, max_attempts, elapsed, exc, delay,
+                    )
+                    self._wait_retry_backoff(delay)
+            raise RuntimeError(f"VOP startup failed: {last_exc}") from last_exc
 
         from utils.model_downloader import (
             VOP_MODEL_BUNDLES,
+            _file_matches,
             ensure_vop_model,
             require_models_subpath,
             select_bundle_family,
@@ -1369,13 +1573,56 @@ class VideoObjectPerceptionPlugin:
         files = entry["files"]
 
         # Prebuilt `.engine` bundle (e.g. JP5.11 or future prebuilt JP6.1):
-        # no /dev/shm cache needed; still serialize deserialization across
-        # containers to prevent simultaneous peak CUDA load spikes.
+        # no /dev/shm cache needed; bounded retries + temp cleanup + SHA-256
+        # verification + serialized deserialization across containers.
         if any(name.endswith(".engine") for name in files):
-            engine_path, vocab = self._resolve_engine()
-            log.info(f"[vop] loading prebuilt engine: {engine_path}")
-            session = self._deserialize_serialized(session_cls, engine_path)
-            return session, vocab, {"engine_path": engine_path}
+            model_dir = os.environ.get("VOP_MODEL_DIR", "/models/vop")
+            last_exc = None
+            last_stage = "download"
+            for attempt in range(1, max_attempts + 1):
+                if self._load_cancel_event.is_set():
+                    raise _StartupCancelled("startup cancelled before prebuilt bundle load")
+                stage = "download"
+                try:
+                    engine_path, vocab = self._resolve_engine()
+                    engine_meta = files.get(os.path.basename(engine_path))
+                    stage = "deserialize"
+                    log.info(f"[vop] loading prebuilt engine: {engine_path}")
+                    session = self._deserialize_serialized(
+                        session_cls, engine_path, verify_meta=engine_meta
+                    )
+                    return session, vocab, {"engine_path": engine_path}
+                except _StartupCancelled:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    last_stage = stage
+                    if stage == "download":
+                        self._cleanup_corrupt_bundle_files(model_dir, files)
+                    elapsed = time.monotonic() - started_at
+                    if attempt >= max_attempts:
+                        log.error(
+                            "[vop] prebuilt startup failed after %d/%d attempts in %.2fs "
+                            "(stage=%s): %s",
+                            attempt, max_attempts, elapsed, stage, exc,
+                        )
+                        raise RuntimeError(
+                            f"VOP startup failed after {attempt}/{max_attempts} attempts "
+                            f"in {elapsed:.1f}s (stage={stage}): {exc}"
+                        ) from exc
+                    delay = self._startup_backoff_seconds(attempt, base_s, cap_s)
+                    self._model_load_status = (
+                        f"正在重试启动 ({stage}, {attempt + 1}/{max_attempts}) …"
+                    )
+                    log.warning(
+                        "[vop] prebuilt startup failed on attempt %d/%d in %.2fs "
+                        "(stage=%s, error=%s); retrying in %.2fs",
+                        attempt, max_attempts, elapsed, stage, exc, delay,
+                    )
+                    self._wait_retry_backoff(delay)
+            raise RuntimeError(
+                f"VOP startup failed (stage={last_stage}): {last_exc}"
+            ) from last_exc
 
         onnx_items = [(n, m) for n, m in files.items() if n.endswith(".onnx")]
         if not onnx_items:
@@ -1387,6 +1634,7 @@ class VideoObjectPerceptionPlugin:
         onnx_name, onnx_meta = onnx_items[0]
         onnx_sha256 = onnx_meta["sha256"]
         onnx_sha12 = onnx_sha256[:12]
+        vocab_meta = files.get("vocab.json")
 
         from utils.tensorrt_runtime import tensorrt_version
         from utils.trt_onnx_builder import (
@@ -1414,7 +1662,7 @@ class VideoObjectPerceptionPlugin:
         )
         os.makedirs(model_dir, exist_ok=True)
         min_free_bytes = self._min_trt_cache_free_bytes(onnx_meta.get("size", 0))
-        shared_dir = self._resolve_trt_cache_dir(
+        active_dir = self._resolve_trt_cache_dir(
             cache_key, model_dir, min_free_bytes=min_free_bytes
         )
 
@@ -1422,20 +1670,23 @@ class VideoObjectPerceptionPlugin:
             lambda text: setattr(self, "_model_load_status", text), "vop-e864"
         )
 
-        def _build_and_load_in_dir(target_dir: str):
-            from utils.trt_onnx_builder import meta_path_for
-
+        def _single_attempt_in_dir(target_dir: str, stage_ref: list[str]):
             os.makedirs(target_dir, exist_ok=True)
             target_engine = os.path.join(target_dir, engine_filename)
             target_vocab = os.path.join(target_dir, "vocab.json")
             lock_path = os.path.join(target_dir, "build.lock")
             shm_cleaned = False
 
+            # Never unlink build.lock so waiting containers stay on the same inode.
             with open(lock_path, "a+b") as lock_file:
                 if fcntl is not None:
                     log.info(f"[vop] acquiring TRT build/load lock: {lock_path}")
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 try:
+                    if self._load_cancel_event.is_set():
+                        raise _StartupCancelled("startup cancelled while waiting on build.lock")
+
+                    stage_ref[0] = "verify"
                     meta = validate_engine_cache(
                         target_engine,
                         onnx_sha256,
@@ -1444,36 +1695,77 @@ class VideoObjectPerceptionPlugin:
                         verify_sha256=True,
                     )
                     if meta is None:
+                        # Purge any stale/corrupt engine, meta, loaders, or temp files
+                        # before downloading & building cleanly.
+                        self._cleanup_engine_cache_artifacts(target_dir, target_engine)
                         log.info(
                             "[vop] TRT cache miss in %s (onnx=%s, trt=%s, policy=%s); "
                             "leader downloading ONNX and building engine",
                             target_dir, onnx_sha12, trt_ver, policy_digest,
                         )
-                        paths = ensure_vop_model(
-                            model_dir, family=key, progress_cb=progress_cb
-                        )
+                        stage_ref[0] = "download"
+                        try:
+                            paths = ensure_vop_model(
+                                model_dir, family=key, progress_cb=progress_cb
+                            )
+                        except Exception:
+                            self._cleanup_corrupt_bundle_files(model_dir, files)
+                            self._cleanup_dirty_temp_files(target_dir)
+                            raise
+
+                        stage_ref[0] = "verify"
                         onnx_path = paths[onnx_name]
                         vocab_path = paths.get("vocab.json")
+                        if not _file_matches(onnx_path, onnx_meta):
+                            self._unlink_quiet(onnx_path)
+                            self._cleanup_corrupt_bundle_files(model_dir, files)
+                            raise ValueError(
+                                f"downloaded ONNX failed size/SHA256 verification: {onnx_path}"
+                            )
+                        if vocab_meta and vocab_path and not _file_matches(vocab_path, vocab_meta):
+                            self._unlink_quiet(vocab_path)
+                            self._cleanup_corrupt_bundle_files(model_dir, files)
+                            raise ValueError(
+                                f"downloaded vocab failed size/SHA256 verification: {vocab_path}"
+                            )
+
                         if (
                             vocab_path
                             and os.path.isfile(vocab_path)
                             and os.path.abspath(vocab_path) != os.path.abspath(target_vocab)
                         ):
-                            vocab_meta = files.get("vocab.json") or {}
-                            self._copy_file_atomic(
-                                vocab_path, target_vocab, vocab_meta.get("sha256")
-                            )
+                            try:
+                                self._copy_file_atomic(
+                                    vocab_path,
+                                    target_vocab,
+                                    vocab_meta.get("sha256") if vocab_meta else None,
+                                )
+                            except Exception:
+                                self._cleanup_dirty_temp_files(
+                                    target_dir, prefixes=("vocab.json", ".vocab.json")
+                                )
+                                if vocab_meta and os.path.isfile(target_vocab) and not _file_matches(target_vocab, vocab_meta):
+                                    self._unlink_quiet(target_vocab)
+                                raise
 
                         self._unlink_quiet(self._loaders_path_for(target_engine))
+                        stage_ref[0] = "build"
                         self._model_load_status = "正在构建 TensorRT 引擎 …"
                         try:
                             self._run_trt_onnx_builder(onnx_path, target_engine, onnx_sha256)
-                        except Exception as exc:
-                            if self._is_enospc_error(exc):
-                                self._unlink_quiet(target_engine)
-                                self._unlink_quiet(meta_path_for(target_engine))
-                                self._unlink_quiet(self._loaders_path_for(target_engine))
+                        except Exception:
+                            # Clean ALL partial/dirty artifacts before releasing build.lock
+                            # so the next container can relay cleanly.
+                            self._cleanup_engine_cache_artifacts(target_dir, target_engine)
+                            if not _file_matches(onnx_path, onnx_meta):
+                                self._unlink_quiet(onnx_path)
+                            self._cleanup_dirty_temp_files(
+                                model_dir,
+                                prefixes=(onnx_name, f".{onnx_name}", "vocab.json", ".vocab.json"),
+                            )
                             raise
+
+                        stage_ref[0] = "verify"
                         meta = validate_engine_cache(
                             target_engine,
                             onnx_sha256,
@@ -1482,6 +1774,7 @@ class VideoObjectPerceptionPlugin:
                             verify_sha256=True,
                         )
                         if meta is None:
+                            self._cleanup_engine_cache_artifacts(target_dir, target_engine)
                             raise RuntimeError(
                                 f"built TRT engine failed cache validation: {target_engine}"
                             )
@@ -1498,15 +1791,65 @@ class VideoObjectPerceptionPlugin:
                             "(sha256=%s, policy=%s, skipping ONNX download & build)",
                             target_engine, meta["engine_sha256"][:12], policy_digest,
                         )
-                        vocab_path = self._ensure_local_vocab(
-                            key, entry, model_dir, target_vocab
-                        )
+                        stage_ref[0] = "download"
+                        try:
+                            vocab_path = self._ensure_local_vocab(
+                                key, entry, model_dir, target_vocab
+                            )
+                            if vocab_meta and vocab_path and not _file_matches(vocab_path, vocab_meta):
+                                self._unlink_quiet(vocab_path)
+                                raise ValueError(
+                                    f"vocab.json failed size/SHA256 verification: {vocab_path}"
+                                )
+                        except Exception:
+                            if vocab_meta:
+                                self._cleanup_corrupt_bundle_files(
+                                    model_dir, {"vocab.json": vocab_meta}
+                                )
+                            raise
+                        # If a prior failed leader attempt left detector.onnx in model_dir,
+                        # remove it now that a verified shared engine cache hit succeeded.
+                        leftover_onnx = os.path.join(model_dir, onnx_name)
+                        if os.path.isfile(leftover_onnx):
+                            self._unlink_quiet(leftover_onnx)
 
                     # Deserialize directly from the verified cache path inside the
                     # lock (no redundant per-container copy to model_dir, and no
                     # simultaneous multi-container CUDA load spikes).
+                    stage_ref[0] = "deserialize"
                     log.info(f"[vop] deserializing engine directly (serialized): {target_engine}")
-                    session = session_cls(target_engine)
+                    session = None
+                    try:
+                        session = session_cls(target_engine)
+                    except Exception as deser_exc:
+                        if session is not None:
+                            try:
+                                session.close()
+                            except Exception:
+                                pass
+                            session = None
+                        gc.collect()
+                        recheck = validate_engine_cache(
+                            target_engine,
+                            onnx_sha256,
+                            trt_ver,
+                            expected_policy_digest=policy_digest,
+                            verify_sha256=True,
+                        )
+                        if recheck is None:
+                            log.warning(
+                                "[vop] cached TRT engine %s failed integrity check after "
+                                "deserialize error (%s); purging corrupt cache + loaders",
+                                target_engine, deser_exc,
+                            )
+                            self._cleanup_engine_cache_artifacts(target_dir, target_engine)
+                        else:
+                            log.warning(
+                                "[vop] deserialize failed on verified healthy engine %s "
+                                "(%s); keeping shared engine intact for peers",
+                                target_engine, deser_exc,
+                            )
+                        raise
 
                     shm_cleaned = self._record_shm_loader_and_maybe_cleanup(
                         target_dir, target_engine, meta["engine_sha256"]
@@ -1526,20 +1869,61 @@ class VideoObjectPerceptionPlugin:
             }
             return session, vocab, provenance
 
-        try:
-            return _build_and_load_in_dir(shared_dir)
-        except Exception as exc:
-            if (
-                self._is_enospc_error(exc)
-                and os.path.abspath(shared_dir) != os.path.abspath(model_dir)
-            ):
-                log.warning(
-                    "[vop] ENOSPC in TRT cache dir %s (%s); falling back to "
-                    "container-local model_dir %s",
-                    shared_dir, exc, model_dir,
+        last_exc = None
+        last_stage = "download"
+        attempt = 0
+        while attempt < max_attempts:
+            if self._load_cancel_event.is_set():
+                raise _StartupCancelled("startup cancelled before retry attempt")
+            stage_ref = ["verify"]
+            try:
+                return _single_attempt_in_dir(active_dir, stage_ref)
+            except _StartupCancelled:
+                raise
+            except Exception as exc:
+                if (
+                    self._is_enospc_error(exc)
+                    and os.path.abspath(active_dir) != os.path.abspath(model_dir)
+                ):
+                    log.warning(
+                        "[vop] ENOSPC in TRT cache dir %s (%s); falling back to "
+                        "container-local model_dir %s",
+                        active_dir, exc, model_dir,
+                    )
+                    active_dir = model_dir
+                    continue
+
+                attempt += 1
+                last_exc = exc
+                last_stage = stage_ref[0]
+                elapsed = time.monotonic() - started_at
+                if attempt >= max_attempts:
+                    log.error(
+                        "[vop] startup failed after %d/%d attempts in %.2fs "
+                        "(stage=%s, cache_dir=%s): %s",
+                        attempt, max_attempts, elapsed, last_stage, active_dir, exc,
+                    )
+                    raise RuntimeError(
+                        f"VOP startup failed after {attempt}/{max_attempts} attempts "
+                        f"in {elapsed:.1f}s (stage={last_stage}): {exc}"
+                    ) from exc
+
+                delay = self._startup_backoff_seconds(attempt, base_s, cap_s)
+                self._model_load_status = (
+                    f"正在重试启动 ({last_stage}, {attempt + 1}/{max_attempts}) …"
                 )
-                return _build_and_load_in_dir(model_dir)
-            raise
+                log.warning(
+                    "[vop] startup attempt %d/%d failed in %.2fs "
+                    "(stage=%s, cache_dir=%s, error=%s); lock released, retrying in %.2fs",
+                    attempt, max_attempts, elapsed, last_stage, active_dir, exc, delay,
+                )
+                # Lock is ALREADY released before sleeping so waiting peers can relay.
+                self._wait_retry_backoff(delay)
+
+        raise RuntimeError(
+            f"VOP startup failed after {max_attempts}/{max_attempts} attempts "
+            f"(stage={last_stage}): {last_exc}"
+        ) from last_exc
 
     def _resolve_engine(self) -> tuple[str, list[str]]:
         """Return (engine path, frozen vocabulary) for the configured model.
@@ -1811,7 +2195,7 @@ class VideoObjectPerceptionPlugin:
                 return {
                     "name": "VideoObjectPerception", "manufacture": "Embodied", "model": self._model_name,
                     "state": "loading",
-                    "desc": "Loading YOLO model...",
+                    "desc": self._model_load_status or "Loading YOLO model...",
                     # **The declaration does not wait for the engine.**
                     #
                     # This reply used to drop it, and agent-core records
@@ -1934,32 +2318,52 @@ class VideoObjectPerceptionPlugin:
                         args.get("camera_info"), input_topic)
             with self._nodes_lock:
                 running = self._nodes.get(node_key)
-            if running is None:
-                if self._model is None:
+                should_spawn_bg = False
+                if running is None and self._model is None:
                     if self._model_loading:
                         return {"state": "loading",
                                 "message": (self._model_load_status
                                             or "Model is still loading, please wait...")}
                     if self._model_load_error:
                         return {"state": "error", "message": f"Model failed to load: {self._model_load_error}"}
-                    # Model not loaded yet — start loading in background
-                    def _bg_start():
-                        self._model_loading = True
-                        self._model_load_error = None
-                        self._model_load_status = None
-                        try:
-                            self._ensure_model()
+                    self._model_loading = True
+                    self._model_load_error = None
+                    self._model_load_status = None
+                    self._pending_start_key = node_key
+                    self._load_cancel_event.clear()
+                    should_spawn_bg = True
+            if should_spawn_bg:
+                # Model not loaded yet — start loading in background
+                def _bg_start():
+                    try:
+                        if self._load_cancel_event.is_set():
+                            raise _StartupCancelled("startup cancelled before model load")
+                        self._ensure_model()
+                        if self._load_cancel_event.is_set():
+                            raise _StartupCancelled("startup cancelled after model load")
+                        self._start_node(node_key, input_topic)
+                        with self._nodes_lock:
                             self._model_loading = False
                             self._model_load_status = None
-                            self._start_node(node_key, input_topic)
-                        except Exception as e:
+                            self._pending_start_key = None
+                    except _StartupCancelled as exc:
+                        with self._nodes_lock:
                             self._model_loading = False
+                            self._model_load_status = None
+                            self._pending_start_key = None
+                        log.info("[vop] background startup cancelled: %s", exc)
+                    except Exception as e:
+                        with self._nodes_lock:
+                            self._model_loading = False
+                            self._model_load_status = None
+                            self._pending_start_key = None
                             self._model_load_error = str(e)
-                            log.error(f"[vop] model load failed: {e}", exc_info=True)
-                    threading.Thread(target=_bg_start, daemon=True, name="vop_model_load").start()
-                    return {"state": "loading", "input": input_topic or "",
-                            "output": output_topic_for(input_topic),
-                            "message": "Model loading in background, will start automatically"}
+                        log.error(f"[vop] model load failed: {e}", exc_info=True)
+                threading.Thread(target=_bg_start, daemon=True, name="vop_model_load").start()
+                return {"state": "loading", "input": input_topic or "",
+                        "output": output_topic_for(input_topic),
+                        "message": "Model loading in background, will start automatically"}
+            if running is None:
                 self._start_node(node_key, input_topic)
                 with self._nodes_lock:
                     running = self._nodes.get(node_key)
@@ -1969,6 +2373,13 @@ class VideoObjectPerceptionPlugin:
             return running.start()
 
         elif action == "stop":
+            with self._nodes_lock:
+                if (self._model_loading or self._active_loads > 0) and (
+                    not instance_id
+                    or self._pending_start_key == instance_id
+                    or not self._nodes
+                ):
+                    self._load_cancel_event.set()
             if instance_id:
                 result = self._retire_node(instance_id)
                 return result if result is not None else {"state": "idle"}

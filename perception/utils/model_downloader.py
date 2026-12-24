@@ -5,12 +5,15 @@ utils/model_downloader.py — Auto-download sherpa-onnx models from COS if missi
 from __future__ import annotations
 
 import hashlib
+from http.client import HTTPException
 import ipaddress
 import logging
 import os
 import tarfile
 import tempfile
+import threading
 import time
+import uuid
 import zipfile
 from urllib.error import URLError
 from urllib.parse import quote, urlparse
@@ -490,6 +493,10 @@ def _fetch_pinned_file(
     total_bytes = total_bytes or int(metadata.get("size") or 0)
     last_error = None
     for attempt in range(1, 4):
+        tmp_dest = (
+            f"{destination}.tmp.{os.getpid()}."
+            f"{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        )
         try:
             log.info(
                 f"[model_downloader] {name}: downloading {label} "
@@ -497,7 +504,7 @@ def _fetch_pinned_file(
             )
             fetched = 0
             last_pct = 0
-            with _open_url(url, timeout=120) as response, open(destination, "wb") as output:
+            with _open_url(url, timeout=120) as response, open(tmp_dest, "wb") as output:
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
@@ -519,15 +526,31 @@ def _fetch_pinned_file(
                                           f"progress_cb failed: {error}")
                 output.flush()
                 os.fsync(output.fileno())
-            _verify_pinned_file(destination, metadata)
-            os.chmod(destination, 0o644)
+            _verify_pinned_file(tmp_dest, metadata)
+            os.chmod(tmp_dest, 0o644)
+            os.replace(tmp_dest, destination)
             return
-        except (URLError, TimeoutError, OSError, ValueError) as error:
+        except (URLError, HTTPException, TimeoutError, OSError, ValueError) as error:
             last_error = error
-            if os.path.exists(destination):
-                os.unlink(destination)
+            if os.path.exists(tmp_dest):
+                try:
+                    os.unlink(tmp_dest)
+                except OSError:
+                    pass
+            if os.path.isfile(destination) and not _file_matches(destination, metadata):
+                try:
+                    os.unlink(destination)
+                except OSError:
+                    pass
             if attempt < 3:
                 time.sleep(3)
+        except BaseException:
+            if os.path.exists(tmp_dest):
+                try:
+                    os.unlink(tmp_dest)
+                except OSError:
+                    pass
+            raise
     raise RuntimeError(
         f"[model_downloader] {name}: failed to download {label}"
     ) from last_error
@@ -672,6 +695,13 @@ def _download_verified_bundle(
                         + (f"; {remaining} source(s) left" if remaining else "")
                     )
             if last_error is not None:
+                for target_name, target_meta in files.items():
+                    cached_target = os.path.join(model_dir, target_name)
+                    if os.path.isfile(cached_target) and not _file_matches(cached_target, target_meta):
+                        try:
+                            os.unlink(cached_target)
+                        except OSError:
+                            pass
                 raise last_error
             done_bytes += int(metadata.get("size") or 0)
 
