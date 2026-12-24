@@ -207,18 +207,35 @@ def test_registration_loop_gating_and_leaderboard_config(monkeypatch):
 
     # Upstream default stays enabled when neither config nor env disables it.
     assert main._should_start_registration({}) is True
+    assert main._resolve_registration_url({}) == "https://localhost:15678"
     assert main._should_start_registration({"registration": {"enabled": True}}) is True
 
     # Disabled cleanly via config, empty URL, or env flag.
     assert main._should_start_registration({"registration": {"enabled": False}}) is False
+    assert main._resolve_registration_url({"registration": {"enabled": False}}) is None
     assert main._should_start_registration({"registration": {"url": ""}}) is False
 
+    # Clear priority: explicit non-empty AGENT_CORE_URL overrides config registration.enabled=false
+    # (preserves legacy container deployments passing -e AGENT_CORE_URL=...)
+    monkeypatch.setenv("AGENT_CORE_URL", "https://10.0.0.5:15678")
+    assert main._should_start_registration({"registration": {"enabled": False}}) is True
+    assert main._resolve_registration_url({"registration": {"enabled": False}}) == "https://10.0.0.5:15678"
+
+    # PERCEPTION_DISABLE_REGISTER=1 has highest priority and overrides even explicit AGENT_CORE_URL.
+    monkeypatch.setenv("PERCEPTION_DISABLE_REGISTER", "1")
+    assert main._should_start_registration({"registration": {"enabled": True}}) is False
+    assert main._resolve_registration_url({"registration": {"enabled": True}}) is None
+    monkeypatch.delenv("PERCEPTION_DISABLE_REGISTER", raising=False)
+
+    # Explicit empty AGENT_CORE_URL="" disables registration.
     monkeypatch.setenv("AGENT_CORE_URL", "")
     assert main._should_start_registration({}) is False
     monkeypatch.delenv("AGENT_CORE_URL", raising=False)
 
-    monkeypatch.setenv("PERCEPTION_DISABLE_REGISTER", "1")
-    assert main._should_start_registration({}) is False
+    # PERCEPTION_DISABLE_REGISTER=0 explicitly re-enables despite registration.enabled=false.
+    monkeypatch.setenv("PERCEPTION_DISABLE_REGISTER", "0")
+    assert main._should_start_registration({"registration": {"enabled": False}}) is True
+    assert main._resolve_registration_url({"registration": {"enabled": False}}) == "https://localhost:15678"
     monkeypatch.delenv("PERCEPTION_DISABLE_REGISTER", raising=False)
 
     # Verify our shipped config.yaml disables both idle services while keeping MCP_PORT=15720.

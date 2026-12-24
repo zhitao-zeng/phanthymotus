@@ -1,7 +1,9 @@
 mcp_port: 15720
 
-# Agent-core registration heartbeat. Disabled in standalone VOP eval mode where
-# no agent-core runs on localhost:15678 (avoids 5s Connection refused retry loop).
+# Agent-core registration heartbeat. Disabled by default in standalone VOP eval
+# mode where no agent-core runs on localhost:15678 (avoids 5s Connection refused
+# retry loop). Explicitly setting a non-empty AGENT_CORE_URL env var still
+# enables registration unless PERCEPTION_DISABLE_REGISTER=1 is also set.
 registration:
   enabled: false
 

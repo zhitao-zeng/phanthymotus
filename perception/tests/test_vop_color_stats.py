@@ -244,3 +244,56 @@ def test_chunked_color_stats_preserves_saturated_gray_and_hue_wraparound_red():
     wrap_red[65:] = (35, 0, 255)   # BGR -> H ≈ 176
     assert color_stats(wrap_red) == _ref_color_stats_f64(wrap_red)
     assert color_block(wrap_red, (0, 0, 65, 130), "name") == _ref_color_block_name_f64(wrap_red)
+
+
+@pytest.mark.parametrize("level_v,expected_brightness", [
+    (30, "dark"),
+    (110, "medium"),
+    (200, "white"),
+])
+@pytest.mark.parametrize("shape", [
+    (64, 49),
+    (49, 64),
+    (65, 49),
+    (129, 49),
+    (1080, 1920),
+    (2160, 3840),
+])
+def test_exact_channel_sum_avoids_boundary_drift_for_name_and_full(level_v, expected_brightness, shape):
+    """Exact float64 channel sums must never drift 30 -> 29.999999999999996 (or
+    110/200) across chunk boundaries, keeping `name` and `full` 100% consistent."""
+    h, w = shape
+    frame = _solid((level_v, level_v, level_v), h=h, w=w)
+
+    full = color_stats(frame)
+    ref_full = _ref_color_stats_f64(frame)
+    assert full == ref_full
+    assert full["dominant_brightness"] == expected_brightness
+    assert full["hsv_mean"][2] == float(level_v)
+
+    streamed = color_block(frame, (0, 0, w, h), "name")
+    ref_streamed = _ref_color_block_name_f64(frame)
+    assert streamed == ref_streamed
+    assert streamed["color"].split(" ")[0] == expected_brightness
+    assert streamed["brightness"] == float(level_v)
+
+
+def test_empty_frame_and_out_of_bounds_boxes_return_empty_without_nan():
+    """Empty height/width frames and boxes strictly past right/bottom edges must
+    return {} rather than raising ZeroDivisionError/NaN or clamping to last pixel."""
+    assert color_stats(np.zeros((0, 10, 3), dtype=np.uint8)) == {}
+    assert color_stats(np.zeros((10, 0, 3), dtype=np.uint8)) == {}
+    assert color_block(np.zeros((0, 10, 3), dtype=np.uint8), None, "name") == {}
+    assert color_block(np.zeros((10, 0, 3), dtype=np.uint8), (0, 0, 5, 5), "name") == {}
+
+    frame = _solid((0, 0, 255), h=50, w=60)
+    # Completely past right edge or bottom edge -> must NOT clamp to column 59 / row 49
+    assert color_stats(frame, (60, 10, 80, 30)) == {}
+    assert color_stats(frame, (120, 10, 150, 30)) == {}
+    assert color_stats(frame, (10, 50, 30, 80)) == {}
+    assert color_stats(frame, (10, 100, 30, 150)) == {}
+    assert color_block(frame, (120, 10, 150, 30), "name") == {}
+    assert color_block(frame, (10, 100, 30, 150), "name") == {}
+    # Completely past left / top edge
+    assert color_stats(frame, (-30, 10, -5, 30)) == {}
+    assert color_stats(frame, (10, -30, 30, -5)) == {}

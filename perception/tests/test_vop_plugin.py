@@ -886,13 +886,9 @@ def test_inference_worker_releases_frame_and_jpeg_immediately_after_frame(monkey
     class _TrackableArray(np.ndarray):
         pass
 
-    class _TrackableBytes:
-        """Minimal buffer-like wrapper that supports weakref."""
-        def __init__(self, payload: bytes):
-            self._buf = payload
-
-        def __buffer__(self, flags):
-            return memoryview(self._buf)
+    class _TrackableBytes(bytearray):
+        """Python 3.10+ C-buffer compatible object that also supports weakref."""
+        pass
 
     decoded_refs = []
 
@@ -1165,7 +1161,8 @@ def test_policy_change_invalidates_cache_and_uses_distinct_policy_key(tmp_path, 
 
 def test_prebuilt_engine_path_serializes_deserialization_without_requiring_shm(tmp_path, monkeypatch):
     """Prebuilt .engine bundles (e.g. JP5.11 or future prebuilt JP6.1) must
-    serialize deserialization across concurrent containers and work without /dev/shm."""
+    serialize deserialization across concurrent containers with ZERO /dev/shm
+    dependency, using VOP_TRT_LOAD_LOCK_DIR when provided."""
     import os
     import time
     from utils import model_downloader as md
@@ -1194,8 +1191,8 @@ def test_prebuilt_engine_path_serializes_deserialization_without_requiring_shm(t
             "vocab.json": str(vocab_file),
         },
     )
-    # Lock inside tmp_path (no /dev/shm dependency)
-    monkeypatch.setenv("VOP_TRT_CACHE_DIR", str(tmp_path / "prebuilt_lock_dir"))
+    lock_dir = tmp_path / "prebuilt_lock_dir"
+    monkeypatch.setenv("VOP_TRT_LOAD_LOCK_DIR", str(lock_dir))
 
     active = 0
     max_active = 0
@@ -1242,17 +1239,296 @@ def test_prebuilt_engine_path_serializes_deserialization_without_requiring_shm(t
     assert len({id(s) for s in sessions}) == n_containers
     assert max_active == 1, f"prebuilt deserialization was not serialized (max={max_active})"
     assert os.path.isfile(str(engine_file))  # never auto-deleted
+    assert os.path.isfile(str(lock_dir / "vop_trt_prebuilt_load.lock"))
 
 
-def test_cv2_set_num_threads_defaults_to_1_and_respects_env_override(monkeypatch):
+def test_prebuilt_engine_never_touches_dev_shm_and_handles_readonly_model_dir(tmp_path, monkeypatch):
+    """Without VOP_TRT_LOAD_LOCK_DIR, prebuilt lock uses writable model_dir and
+    falls back to tempfile.gettempdir() when model_dir is read-only — never /dev/shm."""
+    import os
+    import tempfile
+
+    monkeypatch.delenv("VOP_TRT_LOAD_LOCK_DIR", raising=False)
+    monkeypatch.delenv("VOP_TRT_CACHE_DIR", raising=False)
+
+    # 1) Writable model_dir -> lock stays inside model_dir, never /dev/shm.
+    writable_dir = tmp_path / "writable_models"
+    writable_dir.mkdir()
+    writable_engine = writable_dir / "model.engine"
+    writable_engine.write_bytes(b"prebuilt")
+    lock1 = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(str(writable_engine))
+    assert not lock1.startswith("/dev/shm")
+    assert os.path.dirname(lock1) == str(writable_dir)
+
+    # 2) Read-only model_dir -> falls back to tempfile.gettempdir() cleanly!
+    ro_dir = tmp_path / "readonly_models"
+    ro_dir.mkdir()
+    ro_engine = ro_dir / "model.engine"
+    ro_engine.write_bytes(b"prebuilt")
+    os.chmod(ro_dir, 0o555)
+    try:
+        if os.geteuid() == 0:
+            # Root bypasses 0o555 DAC bits; simulate EACCES on ro_dir open instead.
+            real_open = open
+
+            def _ro_open(path, *args, **kwargs):
+                if str(path).startswith(str(ro_dir)):
+                    raise PermissionError("read-only model_dir")
+                return real_open(path, *args, **kwargs)
+
+            monkeypatch.setattr("builtins.open", _ro_open)
+
+        lock2 = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(str(ro_engine))
+        assert not lock2.startswith("/dev/shm")
+        assert os.path.dirname(lock2) == os.path.realpath(tempfile.gettempdir()) or os.path.dirname(lock2) == tempfile.gettempdir()
+
+        # Full deserialize path succeeds cleanly against read-only model_dir.
+        plugin = vop_plugin.VideoObjectPerceptionPlugin(
+            {"model": str(ro_engine)}, "testns", _FakeExecutor()
+        )
+        loaded = []
+        sess, _vocab, prov = plugin._load_engine_session(lambda p: (loaded.append(p), p)[1])
+        assert sess == str(ro_engine)
+        assert prov["engine_path"] == str(ro_engine)
+    finally:
+        os.chmod(ro_dir, 0o755)
+
+
+def test_small_dev_shm_capacity_falls_back_to_local_model_dir(tmp_path, monkeypatch):
+    """A private/small /dev/shm (e.g. 64 MiB default Docker shm) passes a 1-byte
+    write probe but fails os.statvfs free-space check and must fall back to model_dir."""
+    import os
+    import types
+
+    small_shm = tmp_path / "small_shm"
+    local_dir = str(tmp_path / "local_model_dir")
+    state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, small_shm)
+    monkeypatch.setenv("VOP_MODEL_DIR", local_dir)
+    monkeypatch.delenv("VOP_TRT_CACHE_MIN_FREE_MB", raising=False)
+    monkeypatch.delenv("VOP_TRT_CACHE_MIN_FREE_BYTES", raising=False)
+
+    real_statvfs = os.statvfs
+
+    def _fake_statvfs(path):
+        if os.path.abspath(str(path)).startswith(os.path.abspath(str(small_shm))):
+            # Simulate 64 MiB free (< 256 MiB threshold)
+            return types.SimpleNamespace(f_bavail=16384, f_frsize=4096)
+        return real_statvfs(path)
+
+    monkeypatch.setattr(os, "statvfs", _fake_statvfs)
+
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    _sess, vocab, prov = plugin._load_engine_session(fake_session_cls)
+    assert vocab == ["person", "chair"]
+    assert state["builds"] == 1
+    assert os.path.dirname(prov["engine_path"]) == local_dir
+    assert prov["shm_cleaned"] is False
+    assert os.path.isfile(prov["engine_path"])
+
+
+def test_enospc_during_cache_build_falls_back_to_local_model_dir(tmp_path, monkeypatch):
+    """If the selected shared cache hits ENOSPC mid-build/write, clean up partial
+    files in the cache dir and transparently rebuild + load inside local model_dir."""
+    import errno
+    import os
+
+    shared_cache = tmp_path / "full_shm_cache"
+    local_dir = str(tmp_path / "fallback_local_models")
+    state, fake_session_cls, builder_mod = _setup_fake_onnx_env(tmp_path, monkeypatch, shared_cache)
+    monkeypatch.setenv("VOP_MODEL_DIR", local_dir)
+
+    orig_builder = vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder
+    attempts = []
+
+    def _enospc_on_shared(onnx_path, engine_path, expected_sha):
+        attempts.append(engine_path)
+        if os.path.abspath(engine_path).startswith(os.path.abspath(str(shared_cache))):
+            os.makedirs(os.path.dirname(engine_path), exist_ok=True)
+            with open(engine_path, "wb") as f:
+                f.write(b"partial-truncated")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_builder(onnx_path, engine_path, expected_sha)
+
+    monkeypatch.setattr(
+        vop_plugin.VideoObjectPerceptionPlugin, "_run_trt_onnx_builder",
+        staticmethod(_enospc_on_shared),
+    )
+
+    plugin = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    _sess, vocab, prov = plugin._load_engine_session(fake_session_cls)
+    assert vocab == ["person", "chair"]
+    assert len(attempts) == 2
+    assert os.path.dirname(attempts[0]) == str(shared_cache)
+    assert os.path.dirname(attempts[1]) == local_dir
+    assert os.path.dirname(prov["engine_path"]) == local_dir
+    assert not os.path.exists(attempts[0])  # partial file in shared_cache cleaned up
+    assert os.path.isfile(prov["engine_path"])
+
+
+def test_stale_dead_pids_and_pid1_without_batch_id_do_not_prematurely_delete_shm(tmp_path, monkeypatch):
+    """Job A leaving 9 dead PIDs in .loaders.json must NOT trigger deletion when
+    Job B container #1 loads; only 10 live Job B loaders trigger cleanup. Also
+    pid==1 without VOP_TRT_BATCH_ID skips auto-cleanup to prevent cross-job deletion."""
+    import os
+    import shutil
+    import tempfile
+    import time
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_stale_")
+    try:
+        state, fake_session_cls, builder_mod = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.delenv("VOP_TRT_BATCH_ID", raising=False)
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "m_stale"))
+
+        # 1) Leader builds engine (container #1 of Job A -> we'll inject 9 dead Job A PIDs)
+        p_init = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        _, _, prov0 = p_init._load_engine_session(fake_session_cls)
+        engine_path = prov0["engine_path"]
+        engine_sha = prov0["engine_sha256"]
+        loaders_path = vop_plugin.VideoObjectPerceptionPlugin._loaders_path_for(engine_path)
+
+        # Simulate Job A leaving 9 exited PIDs (dead processes) + 1 expired entry
+        dead_pids = [999900 + i for i in range(9)]
+        real_kill = os.kill
+
+        def _fake_kill(pid, sig):
+            if pid in dead_pids:
+                raise ProcessLookupError(f"dead pid {pid}")
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(os, "kill", _fake_kill)
+        now = time.time()
+        stale_records = [
+            {"loader_id": f"jobA-{i}", "pid": pid, "created_at": now, "batch_id": ""}
+            for i, pid in enumerate(dead_pids)
+        ] + [
+            {"loader_id": "expired-old", "pid": os.getpid(), "created_at": now - 7200, "batch_id": ""}
+        ]
+        with open(loaders_path, "w", encoding="utf-8") as handle:
+            json.dump({"engine_sha256": engine_sha, "loaders": stale_records}, handle)
+
+        # Failed deserialization must NOT be counted
+        class _FailingSession:
+            def __init__(self, _path):
+                raise RuntimeError("simulated CUDA deser error")
+
+        p_fail = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        with pytest.raises(RuntimeError, match="simulated CUDA deser error"):
+            p_fail._load_engine_session(_FailingSession)
+        assert os.path.isfile(engine_path)
+
+        # 2) Job B runs 10 containers: container #1 must prune dead/expired records
+        #    and NOT prematurely delete; only container #10 cleans up /dev/shm!
+        for idx in range(10):
+            p_b = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+            _, _, prov_b = p_b._load_engine_session(fake_session_cls)
+            if idx < 9:
+                assert prov_b["shm_cleaned"] is False
+                assert os.path.isfile(engine_path)
+            else:
+                assert prov_b["shm_cleaned"] is True
+                assert not os.path.exists(engine_path)
+        assert state["builds"] == 1
+
+        # 3) pid == 1 without VOP_TRT_BATCH_ID must NOT auto-delete even after 10 loads
+        monkeypatch.setattr(os, "getpid", lambda: 1)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "2")
+        for _ in range(3):
+            p_pid1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+            _, _, prov_p1 = p_pid1._load_engine_session(fake_session_cls)
+            assert prov_p1["shm_cleaned"] is False
+        assert os.path.isfile(engine_path)
+
+        # 4) pid == 1 WITH VOP_TRT_BATCH_ID scopes cleanly and cleans up at threshold
+        monkeypatch.setenv("VOP_TRT_BATCH_ID", "batch-20261224-b")
+        p_b1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        _, _, pr1 = p_b1._load_engine_session(fake_session_cls)
+        assert pr1["shm_cleaned"] is False
+        p_b2 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        _, _, pr2 = p_b2._load_engine_session(fake_session_cls)
+        assert pr2["shm_cleaned"] is True
+        assert not os.path.exists(engine_path)
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_shm_bookkeeping_io_error_does_not_fail_loaded_session(tmp_path, monkeypatch):
+    """Any I/O error writing .loaders.json or unlinking cache files must log a
+    warning and still return the successfully deserialized session."""
+    import os
+    import shutil
+    import tempfile
+
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)):
+        pytest.skip("/dev/shm not writable on this host")
+
+    shm_dir = tempfile.mkdtemp(dir="/dev/shm", prefix="pytest_vop_ioerr_")
+    try:
+        _state, fake_session_cls, builder_mod = _setup_fake_onnx_env(tmp_path, monkeypatch, shm_dir)
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "10")
+        monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "m_ioerr"))
+
+        # Inject write failure into _atomic_write_json during bookkeeping
+        monkeypatch.setattr(
+            builder_mod,
+            "_atomic_write_json",
+            lambda _p, _d: (_ for _ in ()).throw(OSError("simulated shm write failure")),
+        )
+        p1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        sess1, vocab1, prov1 = p1._load_engine_session(fake_session_cls)
+        assert sess1 is not None
+        assert vocab1 == ["person", "chair"]
+        assert prov1["shm_cleaned"] is False
+
+        # Inject unlink failure when threshold=1 is reached -> shm_cleaned must be False
+        monkeypatch.setenv("VOP_TRT_SHM_CLEANUP_AFTER", "1")
+        monkeypatch.setattr(
+            vop_plugin.VideoObjectPerceptionPlugin,
+            "_unlink_quiet",
+            staticmethod(lambda _p: False),
+        )
+        p2 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+        sess2, _vocab2, prov2 = p2._load_engine_session(fake_session_cls)
+        assert sess2 is not None
+        assert prov2["shm_cleaned"] is False
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
+def test_cv2_set_num_threads_defaults_to_1_and_respects_env_override_threadsafe(monkeypatch):
+    import time
     import types
 
     calls = []
-    fake_cv2 = types.SimpleNamespace(setNumThreads=lambda n: calls.append(n))
+    call_lock = threading.Lock()
+
+    def _recording_set_threads(n):
+        time.sleep(0.02)  # widen race window for concurrent callers
+        with call_lock:
+            calls.append(n)
+
+    fake_cv2 = types.SimpleNamespace(setNumThreads=_recording_set_threads)
 
     monkeypatch.delenv("VOP_CV2_NUM_THREADS", raising=False)
-    assert vop_plugin._configure_cv2_threads(fake_cv2) == 1
-    assert calls == [1]
+    barrier = threading.Barrier(8)
+    results = []
+
+    def _worker():
+        barrier.wait()
+        results.append(vop_plugin._configure_cv2_threads(fake_cv2))
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert results == [1] * 8
+    assert calls == [1], f"expected single thread-safe cv2.setNumThreads(1) call, got {calls}"
 
     monkeypatch.setenv("VOP_CV2_NUM_THREADS", "2")
     assert vop_plugin._configure_cv2_threads(fake_cv2) == 2

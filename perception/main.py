@@ -678,25 +678,50 @@ def _should_start_ws_asr(cfg: dict) -> bool:
     return bool((cfg.get("plugins") or {}).get("asr", {}).get("enabled", False))
 
 
-def _should_start_registration(cfg: dict) -> bool:
-    """Decide whether to start the agent-core heartbeat registration loop.
+_DEFAULT_AGENT_CORE_URL = "https://localhost:15678"
 
-    Can be disabled via PERCEPTION_DISABLE_REGISTER=1, config
-    `registration.enabled: false`, or an explicit empty AGENT_CORE_URL /
-    `registration.url` (e.g. standalone eval mode without agent-core).
+
+def _resolve_registration_url(cfg: dict) -> str | None:
+    """Resolve the effective agent-core registration URL, or None when disabled.
+
+    Precedence (highest to lowest):
+      1. ``PERCEPTION_DISABLE_REGISTER`` env var:
+         - ``1/true/yes`` always disables registration.
+         - ``0/false/no`` explicitly enables registration (using ``AGENT_CORE_URL``,
+           ``registration.url``, or default ``https://localhost:15678`` if non-empty).
+      2. Explicit ``AGENT_CORE_URL`` env var (when set in environment):
+         - empty/whitespace disables registration;
+         - non-empty enables registration against that URL, overriding
+           ``config.yaml``'s ``registration.enabled: false`` so existing
+           agent-core deployments passing ``-e AGENT_CORE_URL=...`` stay compatible.
+      3. ``config.yaml`` ``registration`` section (``enabled: false`` or empty ``url``
+         disables registration).
+      4. Default fallback: ``https://localhost:15678`` (preserves upstream behavior).
     """
     disable_env = os.environ.get("PERCEPTION_DISABLE_REGISTER", "").strip().lower()
     if disable_env in ("1", "true", "yes"):
-        return False
-    reg_cfg = cfg.get("registration")
-    if isinstance(reg_cfg, dict):
-        if reg_cfg.get("enabled") is False:
-            return False
-        if "url" in reg_cfg and not str(reg_cfg.get("url") or "").strip():
-            return False
-    if "AGENT_CORE_URL" in os.environ and not os.environ["AGENT_CORE_URL"].strip():
-        return False
-    return True
+        return None
+    force_enable = disable_env in ("0", "false", "no")
+
+    reg_cfg = cfg.get("registration") if isinstance(cfg.get("registration"), dict) else {}
+
+    if "AGENT_CORE_URL" in os.environ:
+        env_url = os.environ["AGENT_CORE_URL"].strip()
+        return env_url or None
+
+    if not force_enable and reg_cfg.get("enabled") is False:
+        return None
+
+    if "url" in reg_cfg:
+        cfg_url = str(reg_cfg.get("url") or "").strip()
+        return cfg_url or None
+
+    return _DEFAULT_AGENT_CORE_URL
+
+
+def _should_start_registration(cfg: dict) -> bool:
+    """Decide whether to start the agent-core heartbeat registration loop."""
+    return _resolve_registration_url(cfg) is not None
 
 
 def _start_registration(
@@ -826,13 +851,8 @@ def main():
     else:
         log.info("WebSocket ASR server skipped (asr plugin disabled)")
 
-    if _should_start_registration(cfg):
-        reg_cfg = cfg.get("registration")
-        reg_url = (
-            os.environ.get("AGENT_CORE_URL")
-            if "AGENT_CORE_URL" in os.environ
-            else (reg_cfg.get("url") if isinstance(reg_cfg, dict) and "url" in reg_cfg else None)
-        )
+    reg_url = _resolve_registration_url(cfg)
+    if reg_url:
         _start_registration(mcp_port, "Perception Stack", "perception", agent_core_url=reg_url)
     else:
         log.info("agent-core registration skipped (disabled by config/env)")

@@ -24,6 +24,7 @@ Key safety guarantees:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import logging
@@ -562,14 +563,20 @@ def main(argv: list[str] | None = None) -> int:
         stream=sys.stdout,
     )
     args = _parse_args(argv)
-    meta = build_engine_from_onnx(
-        args.onnx,
-        args.engine,
-        onnx_sha256=args.onnx_sha256,
-        fp16=args.fp16,
-        workspace_mb=args.workspace_mb,
-        opt_level=args.opt_level,
-    )
+    try:
+        meta = build_engine_from_onnx(
+            args.onnx,
+            args.engine,
+            onnx_sha256=args.onnx_sha256,
+            fp16=args.fp16,
+            workspace_mb=args.workspace_mb,
+            opt_level=args.opt_level,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            log.error("[trt_onnx_builder] ENOSPC while writing %s: %s", args.engine, exc)
+            return errno.ENOSPC
+        raise
     print(json.dumps(meta, sort_keys=True), flush=True)
     return 0
 

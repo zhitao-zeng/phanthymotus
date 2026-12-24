@@ -32,6 +32,7 @@ reports and what the engine can actually detect cannot drift apart.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -155,12 +157,16 @@ def _region(frame_bgr, bbox=None):
     Shared by `color_stats` and `color_block` so the clamping exists once — the
     box comes from a detector and routinely runs off the edge of the frame.
     """
+    if frame_bgr is None or getattr(frame_bgr, "ndim", 0) < 2:
+        return None
+    height, width = frame_bgr.shape[:2]
+    if height <= 0 or width <= 0:
+        return None
     if bbox is None:
         return frame_bgr
-    height, width = frame_bgr.shape[:2]
     x1, y1, x2, y2 = (int(round(float(v))) for v in bbox)
-    x1, x2 = max(0, min(x1, width - 1)), max(0, min(x2, width))
-    y1, y2 = max(0, min(y1, height - 1)), max(0, min(y2, height))
+    x1, x2 = max(0, min(x1, width)), max(0, min(x2, width))
+    y1, y2 = max(0, min(y1, height)), max(0, min(y2, height))
     if x2 <= x1 or y2 <= y1:
         return None
     return frame_bgr[y1:y2, x1:x2]
@@ -197,6 +203,7 @@ def color_triple(h_mean: float, s_mean: float, v_mean: float) -> str:
 
 
 _COLOR_CHUNK_ROWS = 64
+_cv2_threads_lock = threading.Lock()
 _cv2_threads_applied: Optional[tuple[int, int]] = None
 
 
@@ -214,12 +221,24 @@ def _configure_cv2_threads(cv2_mod) -> Optional[int]:
     key = (id(cv2_mod), n_threads)
     if _cv2_threads_applied == key:
         return n_threads
-    try:
-        set_num_threads(n_threads)
-        _cv2_threads_applied = key
-    except Exception as exc:
-        log.debug("[vop] cv2.setNumThreads(%d) failed: %s", n_threads, exc)
+    with _cv2_threads_lock:
+        if _cv2_threads_applied == key:
+            return n_threads
+        try:
+            set_num_threads(n_threads)
+            _cv2_threads_applied = key
+        except Exception as exc:
+            log.debug("[vop] cv2.setNumThreads(%d) failed: %s", n_threads, exc)
     return n_threads
+
+
+def _sum_elems_3(arr: np.ndarray, cv2_mod) -> np.ndarray:
+    """Return exact float64 per-channel sum for a 3-channel uint8 strip."""
+    sum_elems = getattr(cv2_mod, "sumElems", None)
+    if sum_elems is not None:
+        c0, c1, c2 = sum_elems(arr)[:3]
+        return np.array([float(c0), float(c1), float(c2)], dtype=np.float64)
+    return arr.reshape(-1, 3).sum(axis=0, dtype=np.float64)
 
 
 def _chunked_hsv_mean(
@@ -235,21 +254,11 @@ def _chunked_hsv_mean(
     """
     height, width = region.shape[:2]
     total = float(height * width)
-    h_sum = 0.0
-    s_sum = 0.0
-    v_sum = 0.0
-    sum_elems = getattr(cv2_mod, "sumElems", None)
+    hsv_sum = np.zeros(3, dtype=np.float64)
     for y0 in range(0, height, chunk_rows):
         sub_hsv = cv2_mod.cvtColor(region[y0:y0 + chunk_rows], cv2_mod.COLOR_BGR2HSV)
-        if sum_elems is not None:
-            c0, c1, c2 = sum_elems(sub_hsv)[:3]
-        else:
-            sums = sub_hsv.reshape(-1, 3).sum(axis=0, dtype=np.float64)
-            c0, c1, c2 = float(sums[0]), float(sums[1]), float(sums[2])
-        h_sum += float(c0)
-        s_sum += float(c1)
-        v_sum += float(c2)
-    return h_sum / total, s_sum / total, v_sum / total
+        hsv_sum += _sum_elems_3(sub_hsv, cv2_mod)
+    return float(hsv_sum[0] / total), float(hsv_sum[1] / total), float(hsv_sum[2] / total)
 
 
 def _chunk_mean_and_var(arr: np.ndarray, cv2_mod) -> tuple[np.ndarray, np.ndarray]:
@@ -287,33 +296,45 @@ def _chunked_rgb_hsv_stats(
     cv2_mod,
     chunk_rows: int = _COLOR_CHUNK_ROWS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute float64 (rgb_mean, rgb_var, hsv_mean, hsv_var) in 64-row chunks."""
+    """Compute float64 (rgb_mean, rgb_var, hsv_mean, hsv_var) in 64-row chunks.
+
+    Means accumulate exact integer channel sums in float64 via ``cv2.sumElems``
+    and divide once at the end (avoiding incremental Chan mean ULP drift across
+    bucket thresholds like V=30/110/200), while variances use Chan's parallel
+    formula over strips.
+    """
     height, width = region.shape[:2]
+    total_pixels = float(height * width)
+    bgr_sum = np.zeros(3, dtype=np.float64)
+    hsv_sum = np.zeros(3, dtype=np.float64)
     bgr_count = 0.0
-    bgr_mean = np.zeros(3, dtype=np.float64)
+    bgr_chan_mean = np.zeros(3, dtype=np.float64)
     bgr_m2 = np.zeros(3, dtype=np.float64)
     hsv_count = 0.0
-    hsv_mean = np.zeros(3, dtype=np.float64)
+    hsv_chan_mean = np.zeros(3, dtype=np.float64)
     hsv_m2 = np.zeros(3, dtype=np.float64)
 
     for y0 in range(0, height, chunk_rows):
         sub_bgr = region[y0:y0 + chunk_rows]
         m_px = float(sub_bgr.shape[0] * width)
 
+        bgr_sum += _sum_elems_3(sub_bgr, cv2_mod)
         mb, vb = _chunk_mean_and_var(sub_bgr, cv2_mod)
-        bgr_count, bgr_mean, bgr_m2 = _combine_chan_stats(
-            bgr_count, bgr_mean, bgr_m2, m_px, mb, vb
+        bgr_count, bgr_chan_mean, bgr_m2 = _combine_chan_stats(
+            bgr_count, bgr_chan_mean, bgr_m2, m_px, mb, vb
         )
 
         sub_hsv = cv2_mod.cvtColor(sub_bgr, cv2_mod.COLOR_BGR2HSV)
+        hsv_sum += _sum_elems_3(sub_hsv, cv2_mod)
         mh, vh = _chunk_mean_and_var(sub_hsv, cv2_mod)
-        hsv_count, hsv_mean, hsv_m2 = _combine_chan_stats(
-            hsv_count, hsv_mean, hsv_m2, m_px, mh, vh
+        hsv_count, hsv_chan_mean, hsv_m2 = _combine_chan_stats(
+            hsv_count, hsv_chan_mean, hsv_m2, m_px, mh, vh
         )
 
-    rgb_mean = bgr_mean[::-1]
-    rgb_var = np.maximum(0.0, bgr_m2[::-1] / bgr_count)
-    hsv_var = np.maximum(0.0, hsv_m2 / hsv_count)
+    rgb_mean = (bgr_sum / total_pixels)[::-1]
+    rgb_var = np.maximum(0.0, bgr_m2[::-1] / total_pixels)
+    hsv_mean = hsv_sum / total_pixels
+    hsv_var = np.maximum(0.0, hsv_m2 / total_pixels)
     return rgb_mean, rgb_var, hsv_mean, hsv_var
 
 
@@ -933,6 +954,52 @@ class VideoObjectPerceptionPlugin:
             return 10
 
     @staticmethod
+    def _shm_loader_ttl_seconds() -> float:
+        raw = os.environ.get("VOP_TRT_SHM_LOADER_TTL_S", "1800").strip()
+        if not raw:
+            return 1800.0
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 1800.0
+
+    @staticmethod
+    def _shm_batch_id() -> str:
+        return os.environ.get("VOP_TRT_BATCH_ID", "").strip()
+
+    @staticmethod
+    def _min_trt_cache_free_bytes(onnx_bytes: int = 0) -> int:
+        raw_bytes = os.environ.get("VOP_TRT_CACHE_MIN_FREE_BYTES", "").strip()
+        if raw_bytes:
+            try:
+                return max(0, int(raw_bytes))
+            except ValueError:
+                pass
+        raw_mb = os.environ.get("VOP_TRT_CACHE_MIN_FREE_MB", "").strip()
+        if raw_mb:
+            try:
+                return max(0, int(raw_mb) << 20)
+            except ValueError:
+                pass
+        return max(256 << 20, 2 * max(0, int(onnx_bytes or 0)))
+
+    @staticmethod
+    def _pid_is_dead(pid: int) -> bool:
+        """Return True only when a non-PID-1 process is confirmed gone."""
+        if pid <= 1:
+            return False
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # Process exists (owned by another user).
+            return False
+        except OSError:
+            return False
+
+    @staticmethod
     def _loaders_path_for(engine_path: str) -> str:
         return f"{engine_path}.loaders.json"
 
@@ -947,16 +1014,27 @@ class VideoObjectPerceptionPlugin:
             log.warning("[vop] could not unlink %s: %s", path, exc)
             return False
 
+    @staticmethod
+    def _is_enospc_error(exc: BaseException) -> bool:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            return True
+        text = str(exc).lower()
+        return "no space left on device" in text or "enospc" in text
+
     def _record_shm_loader_and_maybe_cleanup(
         self, shared_dir: str, shared_engine: str, engine_sha256: str
     ) -> bool:
         """Record a successful deserialization from /dev/shm cache and unlink
-        the cached .engine + .meta.json once VOP_TRT_SHM_CLEANUP_AFTER unique
-        loaders have finished. Must be called while holding build.lock.
+        the cached .engine + .meta.json once VOP_TRT_SHM_CLEANUP_AFTER live
+        unique loaders in the same batch have finished. Must be called while
+        holding build.lock.
 
-        Never auto-deletes when shared_dir is outside /dev/shm (e.g. local
-        disk model_dir or explicit disk cache). Keeps build.lock intact so any
-        late/restarting container cleanly observes a cache miss and rebuilds.
+        Guards against stale cross-job records by pruning dead PIDs (pid != 1
+        with ProcessLookupError) and expired entries (> VOP_TRT_SHM_LOADER_TTL_S),
+        scoping by VOP_TRT_BATCH_ID when set, and skipping auto-cleanup when
+        running as pid == 1 without VOP_TRT_BATCH_ID (cannot prove cross-job
+        liveness without --pid=host). Any bookkeeping/unlink I/O error is logged
+        as a warning and never fails an already-deserialized session.
         """
         from utils.trt_onnx_builder import _atomic_write_json, meta_path_for
 
@@ -964,46 +1042,120 @@ class VideoObjectPerceptionPlugin:
         if cleanup_after <= 0 or not self._is_dev_shm_path(shared_dir):
             return False
 
-        loaders_path = self._loaders_path_for(shared_engine)
-        loaders: list[str] = []
-        if os.path.isfile(loaders_path):
-            try:
-                with open(loaders_path, encoding="utf-8") as handle:
-                    data = json.load(handle)
-                if (
-                    isinstance(data, dict)
-                    and data.get("engine_sha256") == engine_sha256
-                    and isinstance(data.get("loaders"), list)
-                ):
-                    loaders = [str(x) for x in data["loaders"]]
-            except (OSError, ValueError):
-                loaders = []
-
-        if self._loader_id not in loaders:
-            loaders.append(self._loader_id)
-
-        if len(loaders) >= cleanup_after:
-            self._unlink_quiet(shared_engine)
-            self._unlink_quiet(meta_path_for(shared_engine))
-            self._unlink_quiet(loaders_path)
+        cur_pid = os.getpid()
+        batch_id = self._shm_batch_id()
+        if cur_pid == 1 and not batch_id:
             log.info(
-                "[vop] freed /dev/shm TRT cache after %d/%d loaders: %s",
-                len(loaders), cleanup_after, shared_engine,
+                "[vop] skipping /dev/shm TRT auto-cleanup for %s "
+                "(pid==1 without VOP_TRT_BATCH_ID cannot distinguish cross-job loaders)",
+                shared_engine,
             )
-            return True
+            return False
 
-        _atomic_write_json(
-            loaders_path,
-            {"engine_sha256": engine_sha256, "loaders": loaders},
-        )
-        return False
+        ttl_s = self._shm_loader_ttl_seconds()
+        now = time.time()
+        loaders_path = self._loaders_path_for(shared_engine)
 
-    @staticmethod
-    def _resolve_trt_cache_dir(cache_key: str, model_dir: str) -> str:
+        try:
+            raw_entries: list[dict] = []
+            if os.path.isfile(loaders_path):
+                try:
+                    with open(loaders_path, encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    if (
+                        isinstance(data, dict)
+                        and data.get("engine_sha256") == engine_sha256
+                        and isinstance(data.get("loaders"), list)
+                    ):
+                        raw_entries = [x for x in data["loaders"] if isinstance(x, dict)]
+                except (OSError, ValueError) as exc:
+                    log.warning("[vop] ignoring unreadable loaders file %s: %s", loaders_path, exc)
+                    raw_entries = []
+
+            kept_by_id: dict[str, dict] = {}
+            for rec in raw_entries:
+                rec_id = str(rec.get("loader_id") or "").strip()
+                if not rec_id:
+                    continue
+                try:
+                    rec_pid = int(rec.get("pid", 0))
+                    rec_ts = float(rec.get("created_at", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                rec_batch = str(rec.get("batch_id") or "").strip()
+                if ttl_s > 0.0 and (now - rec_ts) > ttl_s:
+                    continue
+                if self._pid_is_dead(rec_pid):
+                    continue
+                if batch_id:
+                    if rec_batch != batch_id:
+                        continue
+                else:
+                    if rec_batch or rec_pid <= 1:
+                        continue
+                kept_by_id[rec_id] = {
+                    "loader_id": rec_id,
+                    "pid": rec_pid,
+                    "created_at": rec_ts,
+                    "batch_id": rec_batch,
+                }
+
+            kept_by_id[self._loader_id] = {
+                "loader_id": self._loader_id,
+                "pid": cur_pid,
+                "created_at": now,
+                "batch_id": batch_id,
+            }
+            active_loaders = list(kept_by_id.values())
+
+            if len(active_loaders) >= cleanup_after:
+                removed_engine = self._unlink_quiet(shared_engine)
+                removed_meta = self._unlink_quiet(meta_path_for(shared_engine))
+                self._unlink_quiet(loaders_path)
+                if removed_engine or removed_meta:
+                    log.info(
+                        "[vop] freed /dev/shm TRT cache after %d/%d loaders: %s",
+                        len(active_loaders), cleanup_after, shared_engine,
+                    )
+                    return True
+                log.warning(
+                    "[vop] /dev/shm TRT cache cleanup triggered after %d/%d loaders "
+                    "but neither engine nor meta was unlinked: %s",
+                    len(active_loaders), cleanup_after, shared_engine,
+                )
+                return False
+
+            _atomic_write_json(
+                loaders_path,
+                {"engine_sha256": engine_sha256, "loaders": active_loaders},
+            )
+            return False
+        except Exception as exc:
+            log.warning(
+                "[vop] /dev/shm loader bookkeeping/cleanup failed for %s (%s); "
+                "continuing with loaded session",
+                shared_engine, exc,
+            )
+            return False
+
+    @classmethod
+    def _resolve_trt_cache_dir(
+        cls,
+        cache_key: str,
+        model_dir: str,
+        *,
+        min_free_bytes: Optional[int] = None,
+    ) -> str:
         """Select shared /dev/shm cache dir (for --ipc=host multi-container reuse),
-        falling back to model_dir if /dev/shm is unavailable or unwritable."""
+        verifying writability AND available filesystem space via ``os.statvfs``,
+        falling back to container-local ``model_dir`` if unavailable or too small."""
         explicit = os.environ.get("VOP_TRT_CACHE_DIR", "").strip()
         candidates = [explicit] if explicit else [f"/dev/shm/vop_trt_cache_{cache_key}"]
+        required_bytes = (
+            max(0, int(min_free_bytes))
+            if min_free_bytes is not None
+            else cls._min_trt_cache_free_bytes(0)
+        )
         for candidate in candidates:
             if not candidate:
                 continue
@@ -1015,6 +1167,18 @@ class VideoObjectPerceptionPlugin:
                 with open(probe, "wb") as handle:
                     handle.write(b"1")
                 os.unlink(probe)
+                st = os.statvfs(candidate)
+                avail_bytes = int(st.f_bavail) * int(st.f_frsize)
+                if avail_bytes < required_bytes:
+                    log.warning(
+                        "[vop] TRT cache dir %s has insufficient free space "
+                        "(%.1f MiB < %.1f MiB required); falling back to %s",
+                        candidate,
+                        avail_bytes / (1024 * 1024),
+                        required_bytes / (1024 * 1024),
+                        model_dir,
+                    )
+                    continue
                 return candidate
             except OSError as exc:
                 log.warning(
@@ -1026,17 +1190,22 @@ class VideoObjectPerceptionPlugin:
 
     @staticmethod
     def _resolve_prebuilt_load_lock_path(engine_path: str) -> str:
-        """Pick a cross-container lockfile for serializing prebuilt .engine
-        deserialization, falling back cleanly to the engine's directory when
-        /dev/shm is unavailable (no /dev/shm dependency for prebuilt bundles)."""
-        explicit = os.environ.get("VOP_TRT_CACHE_DIR", "").strip()
-        candidates = (
-            [os.path.join(explicit, "prebuilt_load.lock")]
-            if explicit
-            else [
-                "/dev/shm/vop_trt_prebuilt_load.lock",
-                os.path.join(os.path.dirname(os.path.abspath(engine_path)), "load.lock"),
-            ]
+        """Pick a lockfile for serializing prebuilt .engine deserialization with
+        ZERO /dev/shm dependency:
+
+        1. ``VOP_TRT_LOAD_LOCK_DIR`` (explicit shared writable disk lock dir)
+        2. Engine's own directory (``model_dir``) when writable
+        3. ``tempfile.gettempdir()`` fallback when ``model_dir`` is read-only
+        """
+        explicit_lock_dir = os.environ.get("VOP_TRT_LOAD_LOCK_DIR", "").strip()
+        candidates: list[str] = []
+        if explicit_lock_dir:
+            candidates.append(os.path.join(explicit_lock_dir, "vop_trt_prebuilt_load.lock"))
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(engine_path)), "load.lock")
+        )
+        candidates.append(
+            os.path.join(tempfile.gettempdir(), "vop_trt_prebuilt_load.lock")
         )
         for candidate in candidates:
             try:
@@ -1048,9 +1217,7 @@ class VideoObjectPerceptionPlugin:
                 return candidate
             except OSError:
                 continue
-        fallback = os.path.join(os.path.dirname(os.path.abspath(engine_path)), "load.lock")
-        os.makedirs(os.path.dirname(fallback), exist_ok=True)
-        return fallback
+        raise OSError(f"no writable lock path available for prebuilt engine {engine_path}")
 
     def _deserialize_serialized(self, session_cls, engine_path: str):
         """Deserialize a prebuilt/explicit .engine under a cross-container lock
@@ -1132,6 +1299,15 @@ class VideoObjectPerceptionPlugin:
                 log.info("[vop][trt_builder] %s", line)
         if proc.returncode != 0:
             tail = "\n".join((proc.stdout or "").splitlines()[-20:])
+            if (
+                proc.returncode == errno.ENOSPC
+                or "no space left on device" in tail.lower()
+                or "enospc" in tail.lower()
+            ):
+                raise OSError(
+                    errno.ENOSPC,
+                    f"TRT ONNX builder ran out of space writing {engine_path}: {tail}",
+                )
             raise RuntimeError(
                 f"TRT ONNX builder subprocess failed (exit={proc.returncode}): {tail}"
             )
@@ -1237,103 +1413,133 @@ class VideoObjectPerceptionPlugin:
             os.environ.get("VOP_MODEL_DIR", "/models/vop")
         )
         os.makedirs(model_dir, exist_ok=True)
-        shared_dir = self._resolve_trt_cache_dir(cache_key, model_dir)
-        shared_engine = os.path.join(shared_dir, engine_filename)
-        shared_vocab = os.path.join(shared_dir, "vocab.json")
-        lock_path = os.path.join(shared_dir, "build.lock")
+        min_free_bytes = self._min_trt_cache_free_bytes(onnx_meta.get("size", 0))
+        shared_dir = self._resolve_trt_cache_dir(
+            cache_key, model_dir, min_free_bytes=min_free_bytes
+        )
 
         progress_cb, _ = fetch_status(
             lambda text: setattr(self, "_model_load_status", text), "vop-e864"
         )
 
-        shm_cleaned = False
-        with open(lock_path, "a+b") as lock_file:
-            if fcntl is not None:
-                log.info(f"[vop] acquiring TRT build/load lock: {lock_path}")
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                meta = validate_engine_cache(
-                    shared_engine,
-                    onnx_sha256,
-                    trt_ver,
-                    expected_policy_digest=policy_digest,
-                    verify_sha256=True,
-                )
-                if meta is None:
-                    log.info(
-                        "[vop] TRT cache miss in %s (onnx=%s, trt=%s, policy=%s); "
-                        "leader downloading ONNX and building engine",
-                        shared_dir, onnx_sha12, trt_ver, policy_digest,
-                    )
-                    paths = ensure_vop_model(
-                        model_dir, family=key, progress_cb=progress_cb
-                    )
-                    onnx_path = paths[onnx_name]
-                    vocab_path = paths.get("vocab.json")
-                    if (
-                        vocab_path
-                        and os.path.isfile(vocab_path)
-                        and os.path.abspath(vocab_path) != os.path.abspath(shared_vocab)
-                    ):
-                        vocab_meta = files.get("vocab.json") or {}
-                        self._copy_file_atomic(
-                            vocab_path, shared_vocab, vocab_meta.get("sha256")
-                        )
+        def _build_and_load_in_dir(target_dir: str):
+            from utils.trt_onnx_builder import meta_path_for
 
-                    self._unlink_quiet(self._loaders_path_for(shared_engine))
-                    self._model_load_status = "正在构建 TensorRT 引擎 …"
-                    self._run_trt_onnx_builder(onnx_path, shared_engine, onnx_sha256)
+            os.makedirs(target_dir, exist_ok=True)
+            target_engine = os.path.join(target_dir, engine_filename)
+            target_vocab = os.path.join(target_dir, "vocab.json")
+            lock_path = os.path.join(target_dir, "build.lock")
+            shm_cleaned = False
+
+            with open(lock_path, "a+b") as lock_file:
+                if fcntl is not None:
+                    log.info(f"[vop] acquiring TRT build/load lock: {lock_path}")
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
                     meta = validate_engine_cache(
-                        shared_engine,
+                        target_engine,
                         onnx_sha256,
                         trt_ver,
                         expected_policy_digest=policy_digest,
                         verify_sha256=True,
                     )
                     if meta is None:
-                        raise RuntimeError(
-                            f"built TRT engine failed cache validation: {shared_engine}"
+                        log.info(
+                            "[vop] TRT cache miss in %s (onnx=%s, trt=%s, policy=%s); "
+                            "leader downloading ONNX and building engine",
+                            target_dir, onnx_sha12, trt_ver, policy_digest,
                         )
-                    # Free container-local ONNX (~112 MB) once the engine is verified.
-                    if os.path.isfile(onnx_path):
+                        paths = ensure_vop_model(
+                            model_dir, family=key, progress_cb=progress_cb
+                        )
+                        onnx_path = paths[onnx_name]
+                        vocab_path = paths.get("vocab.json")
+                        if (
+                            vocab_path
+                            and os.path.isfile(vocab_path)
+                            and os.path.abspath(vocab_path) != os.path.abspath(target_vocab)
+                        ):
+                            vocab_meta = files.get("vocab.json") or {}
+                            self._copy_file_atomic(
+                                vocab_path, target_vocab, vocab_meta.get("sha256")
+                            )
+
+                        self._unlink_quiet(self._loaders_path_for(target_engine))
+                        self._model_load_status = "正在构建 TensorRT 引擎 …"
                         try:
-                            os.unlink(onnx_path)
-                            log.info(f"[vop] removed temporary ONNX after verified build: {onnx_path}")
-                        except OSError as exc:
-                            log.warning(f"[vop] could not remove temporary ONNX {onnx_path}: {exc}")
-                else:
-                    log.info(
-                        "[vop] follower reusing verified TRT engine cache %s "
-                        "(sha256=%s, policy=%s, skipping ONNX download & build)",
-                        shared_engine, meta["engine_sha256"][:12], policy_digest,
-                    )
-                    vocab_path = self._ensure_local_vocab(
-                        key, entry, model_dir, shared_vocab
-                    )
+                            self._run_trt_onnx_builder(onnx_path, target_engine, onnx_sha256)
+                        except Exception as exc:
+                            if self._is_enospc_error(exc):
+                                self._unlink_quiet(target_engine)
+                                self._unlink_quiet(meta_path_for(target_engine))
+                                self._unlink_quiet(self._loaders_path_for(target_engine))
+                            raise
+                        meta = validate_engine_cache(
+                            target_engine,
+                            onnx_sha256,
+                            trt_ver,
+                            expected_policy_digest=policy_digest,
+                            verify_sha256=True,
+                        )
+                        if meta is None:
+                            raise RuntimeError(
+                                f"built TRT engine failed cache validation: {target_engine}"
+                            )
+                        # Free container-local ONNX (~112 MB) once the engine is verified.
+                        if os.path.isfile(onnx_path):
+                            try:
+                                os.unlink(onnx_path)
+                                log.info(f"[vop] removed temporary ONNX after verified build: {onnx_path}")
+                            except OSError as exc:
+                                log.warning(f"[vop] could not remove temporary ONNX {onnx_path}: {exc}")
+                    else:
+                        log.info(
+                            "[vop] follower reusing verified TRT engine cache %s "
+                            "(sha256=%s, policy=%s, skipping ONNX download & build)",
+                            target_engine, meta["engine_sha256"][:12], policy_digest,
+                        )
+                        vocab_path = self._ensure_local_vocab(
+                            key, entry, model_dir, target_vocab
+                        )
 
-                # Deserialize directly from the verified shared cache path
-                # inside the lock (no redundant per-container copy to model_dir,
-                # and no simultaneous multi-container CUDA load spikes).
-                log.info(f"[vop] deserializing engine directly (serialized): {shared_engine}")
-                session = session_cls(shared_engine)
+                    # Deserialize directly from the verified cache path inside the
+                    # lock (no redundant per-container copy to model_dir, and no
+                    # simultaneous multi-container CUDA load spikes).
+                    log.info(f"[vop] deserializing engine directly (serialized): {target_engine}")
+                    session = session_cls(target_engine)
 
-                shm_cleaned = self._record_shm_loader_and_maybe_cleanup(
-                    shared_dir, shared_engine, meta["engine_sha256"]
+                    shm_cleaned = self._record_shm_loader_and_maybe_cleanup(
+                        target_dir, target_engine, meta["engine_sha256"]
+                    )
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+            vocab = self._read_vocab(vocab_path)
+            provenance = {
+                "onnx_sha256": onnx_sha256,
+                "engine_path": target_engine,
+                "engine_sha256": meta["engine_sha256"],
+                "trt_version": trt_ver,
+                "policy_digest": policy_digest,
+                "shm_cleaned": shm_cleaned,
+            }
+            return session, vocab, provenance
+
+        try:
+            return _build_and_load_in_dir(shared_dir)
+        except Exception as exc:
+            if (
+                self._is_enospc_error(exc)
+                and os.path.abspath(shared_dir) != os.path.abspath(model_dir)
+            ):
+                log.warning(
+                    "[vop] ENOSPC in TRT cache dir %s (%s); falling back to "
+                    "container-local model_dir %s",
+                    shared_dir, exc, model_dir,
                 )
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-        vocab = self._read_vocab(vocab_path)
-        provenance = {
-            "onnx_sha256": onnx_sha256,
-            "engine_path": shared_engine,
-            "engine_sha256": meta["engine_sha256"],
-            "trt_version": trt_ver,
-            "policy_digest": policy_digest,
-            "shm_cleaned": shm_cleaned,
-        }
-        return session, vocab, provenance
+                return _build_and_load_in_dir(model_dir)
+            raise
 
     def _resolve_engine(self) -> tuple[str, list[str]]:
         """Return (engine path, frozen vocabulary) for the configured model.
