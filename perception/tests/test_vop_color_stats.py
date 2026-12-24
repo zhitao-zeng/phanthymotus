@@ -9,9 +9,9 @@ from vision_stubs import PERCEPTION_ROOT  # noqa: F401  (installs ROS stubs, set
 cv2 = pytest.importorskip("cv2")
 
 from plugins.vop import (_BRIGHTNESS_NAMES, _HUE_NAMES,  # noqa: E402
-                         _SATURATION_NAMES, color_name, color_stats,
-                         color_triple, dominant_brightness, dominant_hue,
-                         dominant_saturation)
+                         _SATURATION_NAMES, color_block, color_name,
+                         color_stats, color_triple, dominant_brightness,
+                         dominant_hue, dominant_saturation)
 
 
 def _solid(bgr, h=40, w=60):
@@ -175,3 +175,72 @@ def test_neutral_and_gray_always_come_together():
     for h, s, v in _all_triples():
         _brightness, saturation, hue = color_triple(h, s, v).split(" ")
         assert (hue == "neutral") == (saturation == "gray")
+
+
+# ── 64-row chunked float64 exact-parity tests ────────────────────────────────
+
+def _ref_color_stats_f64(region):
+    rgb = region[:, :, ::-1].reshape(-1, 3).astype(np.float64)
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.float64)
+    rgb_mean, rgb_var = rgb.mean(axis=0), rgb.var(axis=0)
+    hsv_mean, hsv_var = hsv.mean(axis=0), hsv.var(axis=0)
+    h, sat, val = (float(v) for v in hsv_mean)
+    return {
+        "rgb_mean": [round(float(v), 1) for v in rgb_mean],
+        "rgb_var": [round(float(v), 1) for v in rgb_var],
+        "hsv_mean": [round(float(v), 1) for v in hsv_mean],
+        "hsv_var": [round(float(v), 1) for v in hsv_var],
+        "dominant_hue": dominant_hue(h, sat, val),
+        "dominant_saturation": dominant_saturation(sat),
+        "dominant_brightness": dominant_brightness(val),
+        "color_name": color_name(h, sat, val),
+    }
+
+
+def _ref_color_block_name_f64(region):
+    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.float64)
+    h, s, v = (float(x) for x in hsv.mean(axis=0))
+    return {"color": color_triple(h, s, v), "brightness": round(v, 1)}
+
+
+@pytest.mark.parametrize("shape", [
+    (1, 1),
+    (63, 17),
+    (64, 31),
+    (65, 33),
+    (129, 77),
+    (1080, 1920),
+    (2160, 3840),
+])
+def test_chunked_color_stats_and_block_match_full_roi_float64(shape):
+    """64-row chunked float64 calculation must match full-ROI float64 across
+    edge heights (1, 63, 64, 65), odd widths, 1080p, and 4K frames."""
+    h, w = shape
+    rng = np.random.default_rng(h * 10007 + w)
+    frame = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+
+    assert color_stats(frame) == _ref_color_stats_f64(frame)
+    assert color_block(frame, (0, 0, w, h), "name") == _ref_color_block_name_f64(frame)
+    assert color_block(frame, (0, 0, w, h), "full") == {"color": _ref_color_stats_f64(frame)}
+    assert color_block(frame, (0, 0, w, h), "off") == {}
+
+
+def test_chunked_color_stats_preserves_saturated_gray_and_hue_wraparound_red():
+    """Verify saturated, neutral gray, and red hue-wraparound patches (H≈0 and H≈179)."""
+    # Saturated vivid blue patch across chunk boundary (130 rows)
+    vivid = _solid((240, 20, 10), 130, 51)
+    assert color_stats(vivid) == _ref_color_stats_f64(vivid)
+    assert color_block(vivid, (0, 0, 51, 130), "name") == _ref_color_block_name_f64(vivid)
+
+    # Neutral gray gradient across chunk boundary
+    gray_col = np.linspace(40, 200, 131, dtype=np.uint8)[:, None, None]
+    gray = np.broadcast_to(gray_col, (131, 47, 3)).copy()
+    assert color_stats(gray) == _ref_color_stats_f64(gray)
+    assert color_block(gray, (0, 0, 47, 131), "name") == _ref_color_block_name_f64(gray)
+
+    # Hue-wraparound red: top half orange-red (H≈3), bottom half crimson-red (H≈176)
+    wrap_red = np.empty((130, 65, 3), dtype=np.uint8)
+    wrap_red[:65] = (0, 25, 255)   # BGR -> H ≈ 3
+    wrap_red[65:] = (35, 0, 255)   # BGR -> H ≈ 176
+    assert color_stats(wrap_red) == _ref_color_stats_f64(wrap_red)
+    assert color_block(wrap_red, (0, 0, 65, 130), "name") == _ref_color_block_name_f64(wrap_red)

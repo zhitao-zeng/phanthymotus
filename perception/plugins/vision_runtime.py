@@ -28,6 +28,7 @@ has a different output layout and is rejected rather than silently misread.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Optional
 
 import numpy as np
@@ -36,6 +37,9 @@ log = logging.getLogger(__name__)
 
 PAD_VALUE = 114          # ultralytics' letterbox grey; matching it keeps the
                          # input distribution the weights were trained on
+_U8_TO_F32_LUT = np.arange(256, dtype=np.float32) / np.float32(255.0)
+_U8_TO_F16_LUT = _U8_TO_F32_LUT.astype(np.float16)
+_TO_BLOB_CHUNK_ROWS = 64
 
 
 class VisionDecodeError(ValueError):
@@ -66,31 +70,89 @@ class LetterboxMeta:
                 f"orig={self.orig_w}x{self.orig_h})")
 
 
-def letterbox(image: np.ndarray, dst_w: int, dst_h: int) -> tuple[np.ndarray, LetterboxMeta]:
-    """Resize preserving aspect ratio and pad to (dst_h, dst_w). Returns HWC uint8."""
+def letterbox(
+    image: np.ndarray,
+    dst_w: int,
+    dst_h: int,
+    *,
+    out: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, LetterboxMeta]:
+    """Resize preserving aspect ratio and pad to (dst_h, dst_w). Returns HWC uint8.
+
+    When ``out`` is provided with shape ``(dst_h, dst_w, C)`` and ``uint8``
+    dtype, the caller's buffer is filled in-place so repeated frames avoid
+    reallocating the letterbox canvas.
+    """
     import cv2
 
     orig_h, orig_w = image.shape[:2]
     if orig_h <= 0 or orig_w <= 0:
         raise ValueError(f"empty frame: {image.shape}")
 
+    channels = image.shape[2]
     scale = min(dst_w / orig_w, dst_h / orig_h)
     new_w, new_h = max(1, round(orig_w * scale)), max(1, round(orig_h * scale))
     resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
-    canvas = np.full((dst_h, dst_w, image.shape[2]), PAD_VALUE, dtype=np.uint8)
     pad_x = (dst_w - new_w) // 2
     pad_y = (dst_h - new_h) // 2
+    if (
+        out is not None
+        and out.shape == (dst_h, dst_w, channels)
+        and out.dtype == np.uint8
+    ):
+        canvas = out
+        if pad_y > 0:
+            canvas[:pad_y, :, :] = PAD_VALUE
+        if pad_y + new_h < dst_h:
+            canvas[pad_y + new_h:, :, :] = PAD_VALUE
+        if pad_x > 0:
+            canvas[pad_y:pad_y + new_h, :pad_x, :] = PAD_VALUE
+        if pad_x + new_w < dst_w:
+            canvas[pad_y:pad_y + new_h, pad_x + new_w:, :] = PAD_VALUE
+    else:
+        canvas = np.full((dst_h, dst_w, channels), PAD_VALUE, dtype=np.uint8)
     canvas[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
     return canvas, LetterboxMeta(scale, pad_x, pad_y, orig_w, orig_h)
 
 
-def to_blob(canvas: np.ndarray, dtype) -> np.ndarray:
-    """HWC BGR uint8 → NCHW RGB float in [0,1], contiguous, in the engine dtype."""
+def to_blob(
+    canvas: np.ndarray,
+    dtype,
+    *,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """HWC BGR uint8 → NCHW RGB float in [0,1], contiguous, in the engine dtype.
+
+    When ``out`` is provided with shape ``(1, C, H, W)``, matching ``dtype``,
+    and C-contiguous layout, conversion writes directly into ``out`` without
+    allocating a full-frame float32 intermediate buffer.
+    """
+    target_dtype = np.dtype(dtype)
+    h, w, c = canvas.shape
+    if (
+        out is not None
+        and out.shape == (1, c, h, w)
+        and out.dtype == target_dtype
+        and out.flags.c_contiguous
+    ):
+        if target_dtype == np.float32:
+            for dst_c in range(c):
+                out[0, dst_c] = canvas[:, :, c - 1 - dst_c]
+            np.divide(out, np.float32(255.0), out=out)
+            return out
+        lut = _U8_TO_F16_LUT if target_dtype == np.float16 else _U8_TO_F32_LUT.astype(target_dtype)
+        for dst_c in range(c):
+            src_c = c - 1 - dst_c
+            for y0 in range(0, h, _TO_BLOB_CHUNK_ROWS):
+                y1 = min(h, y0 + _TO_BLOB_CHUNK_ROWS)
+                out[0, dst_c, y0:y1] = lut[canvas[y0:y1, :, src_c]]
+        return out
+
     rgb = canvas[:, :, ::-1]
     blob = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32)
     blob /= 255.0
-    return blob.astype(dtype, copy=False)
+    return blob.astype(target_dtype, copy=False)
 
 
 def undo_letterbox(boxes: np.ndarray, meta: LetterboxMeta) -> np.ndarray:
@@ -395,10 +457,11 @@ def decode_depth(outputs, meta: LetterboxMeta | None) -> np.ndarray:
 # ── engine session ───────────────────────────────────────────────────────────
 
 class VisionEngineSession:
-    """One TensorRT engine plus the letterbox that feeds it.
+    """One TensorRT engine plus reusable letterbox/blob buffers that feed it.
 
-    Thread safety comes from TensorRTEngine, which serializes `infer`; this
-    class adds no mutable state of its own beyond the cached input geometry.
+    Pre-allocates a fixed ``(in_h, in_w, in_c)`` uint8 canvas and a contiguous
+    ``(1, in_c, in_h, in_w)`` input blob buffer guarded by ``_infer_lock`` so
+    repeated inferences do not churn multi-MiB contiguous heap allocations.
     """
 
     def __init__(self, engine_path, *, device_id: int = 0):
@@ -410,7 +473,14 @@ class VisionEngineSession:
             raise VisionDecodeError(
                 f"vision engine must take one NCHW input; got shape {shape}"
             )
-        self._in_h, self._in_w = int(shape[2]), int(shape[3])
+        self._in_c, self._in_h, self._in_w = int(shape[1]), int(shape[2]), int(shape[3])
+        self._infer_lock = threading.Lock()
+        self._canvas: Optional[np.ndarray] = np.full(
+            (self._in_h, self._in_w, self._in_c), PAD_VALUE, dtype=np.uint8
+        )
+        self._blob: Optional[np.ndarray] = np.empty(
+            (1, self._in_c, self._in_h, self._in_w), dtype=self._engine.input_dtype
+        )
         log.info("[vision] engine %s input %dx%d, outputs %s",
                  engine_path, self._in_w, self._in_h, self._engine.output_names)
 
@@ -447,9 +517,13 @@ class VisionEngineSession:
         return []
 
     def infer(self, frame: np.ndarray) -> tuple[list, LetterboxMeta]:
-        canvas, meta = letterbox(frame, self._in_w, self._in_h)
-        blob = to_blob(canvas, self._engine.input_dtype)
-        return self._engine.infer(blob), meta
+        with self._infer_lock:
+            canvas, meta = letterbox(frame, self._in_w, self._in_h, out=self._canvas)
+            blob = to_blob(canvas, self._engine.input_dtype, out=self._blob)
+            return self._engine.infer(blob), meta
 
     def close(self) -> None:
+        with self._infer_lock:
+            self._canvas = None
+            self._blob = None
         self._engine.close()

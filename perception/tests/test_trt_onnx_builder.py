@@ -298,23 +298,73 @@ def test_build_engine_from_onnx_atomic_write_and_workspace_fallback(tmp_path, mo
 
     meta = tb.build_engine_from_onnx(onnx_file, engine_file, onnx_sha256=onnx_sha, fp16=True)
 
-    assert recorded_ws == [512 << 20, 256 << 20]
-    assert recorded_opt == [2, 2]
+    assert recorded_ws == [384 << 20, 256 << 20]
+    assert recorded_opt == [1, 1]
     assert "FP16" in recorded_flags
     assert "PREFER_PRECISION_CONSTRAINTS" in recorded_flags
+    assert meta["requested_workspace_mb"] == 384
     assert meta["workspace_mb"] == 256
+    assert meta["opt_level"] == 1
+    assert meta["fp32_policy_version"] == tb.FP32_POLICY_VERSION
+    expected_digest = tb.compute_build_policy_digest(
+        onnx_sha,
+        "10.4.0.26",
+        fp16=True,
+        opt_level=1,
+        workspace_mb=384,
+        fp32_policy_version=tb.FP32_POLICY_VERSION,
+    )
+    assert meta["policy_digest"] == expected_digest
     assert meta["fp32_protected_layers"] == 1
     assert meta["onnx_sha256"] == onnx_sha
     assert meta["trt_version"] == "10.4.0.26"
     assert engine_file.read_bytes() == b"TRT10-SERIALIZED-ENGINE-BYTES"
 
-    # Cache validation passes on exact match, fails on mismatch or corruption
-    assert tb.validate_engine_cache(engine_file, onnx_sha, "10.4.0.26") is not None
+    # Cache validation passes on exact match (including policy digest), fails on mismatch or corruption
+    assert tb.validate_engine_cache(
+        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest=expected_digest
+    ) is not None
+    assert tb.validate_engine_cache(
+        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest="deadbeefcafe"
+    ) is None
     assert tb.validate_engine_cache(engine_file, "wrong-sha", "10.4.0.26") is None
     assert tb.validate_engine_cache(engine_file, onnx_sha, "8.5.2.2") is None
 
     engine_file.write_bytes(b"TRT10-SERIALIZED-ENGINE-CORRP")  # same size, bad sha
-    assert tb.validate_engine_cache(engine_file, onnx_sha, "10.4.0.26", verify_sha256=True) is None
+    assert tb.validate_engine_cache(
+        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest=expected_digest, verify_sha256=True
+    ) is None
+
+
+def test_policy_digest_changes_for_every_build_policy_knob(monkeypatch):
+    monkeypatch.delenv("VOP_TRT_OPT_LEVEL", raising=False)
+    monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+
+    assert tb.DEFAULT_OPT_LEVEL == 1
+    assert tb.DEFAULT_WORKSPACE_MB == 384
+
+    base = tb.compute_build_policy_digest(
+        "a" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+    )
+    assert len(base) == 12
+    assert base != tb.compute_build_policy_digest(
+        "b" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+    )
+    assert base != tb.compute_build_policy_digest(
+        "a" * 64, "10.5.0.0", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+    )
+    assert base != tb.compute_build_policy_digest(
+        "a" * 64, "10.4.0.26", fp16=False, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+    )
+    assert base != tb.compute_build_policy_digest(
+        "a" * 64, "10.4.0.26", fp16=True, opt_level=2, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+    )
+    assert base != tb.compute_build_policy_digest(
+        "a" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=512, fp32_policy_version="e864-fp32-v1"
+    )
+    assert base != tb.compute_build_policy_digest(
+        "a" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v2"
+    )
 
 
 # ── bundle & private LAN direct-connect tests ────────────────────────────────

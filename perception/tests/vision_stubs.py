@@ -410,12 +410,32 @@ def _install_fake_cv2():
     cv2.putText = putText
     cv2.imencode = imencode
 
+    def sumElems(src):
+        flat = src.reshape(-1, src.shape[-1]) if src.ndim >= 3 else src.reshape(-1, 1)
+        sums = flat.sum(axis=0, dtype=_np.float64).tolist()
+        while len(sums) < 4:
+            sums.append(0.0)
+        return tuple(float(v) for v in sums[:4])
+
+    def meanStdDev(src):
+        flat = src.reshape(-1, src.shape[-1]).astype(_np.float64) if src.ndim >= 3 else src.reshape(-1, 1).astype(_np.float64)
+        mean = flat.mean(axis=0).reshape(-1, 1)
+        std = flat.std(axis=0).reshape(-1, 1)
+        return mean, std
+
+    def setNumThreads(n):
+        cv2.__num_threads__ = int(n)
+
     cv2.COLOR_BGR2HSV = 40
     cv2.imdecode = imdecode
     cv2.resize = resize
     cv2.copyMakeBorder = copyMakeBorder
     cv2.cvtColor = cvtColor
     cv2.connectedComponents = connectedComponents
+    cv2.sumElems = sumElems
+    cv2.meanStdDev = meanStdDev
+    cv2.setNumThreads = setNumThreads
+    cv2.__num_threads__ = None
     cv2.__motus_fake__ = True
     sys.modules["cv2"] = cv2
 

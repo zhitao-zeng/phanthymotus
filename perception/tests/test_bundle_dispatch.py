@@ -179,3 +179,50 @@ def test_get_all_tools_prefixes_sub_tools_only(bundle_cls):
     assert names == {"face_recognition", "asr", "asr_start"}
     for name in names:
         assert bundle.owns(name), name
+
+
+# ── eval-mode idle service gating (WS ASR & agent-core registration) ─────────
+
+def test_ws_asr_is_skipped_when_asr_disabled_and_enabled_when_asr_on(monkeypatch):
+    import main
+
+    monkeypatch.delenv("PERCEPTION_ENABLE_WS_ASR", raising=False)
+    assert main._should_start_ws_asr({"plugins": {"asr": {"enabled": False}}}) is False
+    assert main._should_start_ws_asr({"plugins": {"vop": {"enabled": True}}}) is False
+    assert main._should_start_ws_asr({"plugins": {"asr": {"enabled": True}}}) is True
+    assert main._should_start_ws_asr({"ws_asr": {"enabled": True}, "plugins": {"asr": {"enabled": False}}}) is True
+
+    monkeypatch.setenv("PERCEPTION_ENABLE_WS_ASR", "1")
+    assert main._should_start_ws_asr({"plugins": {"asr": {"enabled": False}}}) is True
+    monkeypatch.setenv("PERCEPTION_ENABLE_WS_ASR", "0")
+    assert main._should_start_ws_asr({"plugins": {"asr": {"enabled": True}}}) is False
+
+
+def test_registration_loop_gating_and_leaderboard_config(monkeypatch):
+    import main
+    import yaml
+
+    monkeypatch.delenv("PERCEPTION_DISABLE_REGISTER", raising=False)
+    monkeypatch.delenv("AGENT_CORE_URL", raising=False)
+
+    # Upstream default stays enabled when neither config nor env disables it.
+    assert main._should_start_registration({}) is True
+    assert main._should_start_registration({"registration": {"enabled": True}}) is True
+
+    # Disabled cleanly via config, empty URL, or env flag.
+    assert main._should_start_registration({"registration": {"enabled": False}}) is False
+    assert main._should_start_registration({"registration": {"url": ""}}) is False
+
+    monkeypatch.setenv("AGENT_CORE_URL", "")
+    assert main._should_start_registration({}) is False
+    monkeypatch.delenv("AGENT_CORE_URL", raising=False)
+
+    monkeypatch.setenv("PERCEPTION_DISABLE_REGISTER", "1")
+    assert main._should_start_registration({}) is False
+    monkeypatch.delenv("PERCEPTION_DISABLE_REGISTER", raising=False)
+
+    # Verify our shipped config.yaml disables both idle services while keeping MCP_PORT=15720.
+    cfg = yaml.safe_load((PERCEPTION_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    assert cfg["mcp_port"] == 15720
+    assert main._should_start_ws_asr(cfg) is False
+    assert main._should_start_registration(cfg) is False

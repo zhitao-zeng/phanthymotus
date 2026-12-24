@@ -665,11 +665,58 @@ def _start_ws_thread(ws_port: int):
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 
-def _start_registration(mcp_port: int, name: str, category: str):
+def _should_start_ws_asr(cfg: dict) -> bool:
+    """Start the WebSocket ASR server only when ASR is enabled (or opted in)."""
+    env = os.environ.get("PERCEPTION_ENABLE_WS_ASR", "").strip().lower()
+    if env in ("1", "true", "yes"):
+        return True
+    if env in ("0", "false", "no"):
+        return False
+    ws_cfg = cfg.get("ws_asr")
+    if isinstance(ws_cfg, dict) and "enabled" in ws_cfg:
+        return bool(ws_cfg["enabled"])
+    return bool((cfg.get("plugins") or {}).get("asr", {}).get("enabled", False))
+
+
+def _should_start_registration(cfg: dict) -> bool:
+    """Decide whether to start the agent-core heartbeat registration loop.
+
+    Can be disabled via PERCEPTION_DISABLE_REGISTER=1, config
+    `registration.enabled: false`, or an explicit empty AGENT_CORE_URL /
+    `registration.url` (e.g. standalone eval mode without agent-core).
+    """
+    disable_env = os.environ.get("PERCEPTION_DISABLE_REGISTER", "").strip().lower()
+    if disable_env in ("1", "true", "yes"):
+        return False
+    reg_cfg = cfg.get("registration")
+    if isinstance(reg_cfg, dict):
+        if reg_cfg.get("enabled") is False:
+            return False
+        if "url" in reg_cfg and not str(reg_cfg.get("url") or "").strip():
+            return False
+    if "AGENT_CORE_URL" in os.environ and not os.environ["AGENT_CORE_URL"].strip():
+        return False
+    return True
+
+
+def _start_registration(
+    mcp_port: int,
+    name: str,
+    category: str,
+    *,
+    agent_core_url: str | None = None,
+):
     """Register this driver with agent-core in a background thread, then heartbeat every 30s."""
     import urllib.request as _urllib
     import ssl as _ssl
-    agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    agent_core_url = (
+        agent_core_url
+        if agent_core_url is not None
+        else os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    ).strip()
+    if not agent_core_url:
+        log.info("[register] skipped (empty AGENT_CORE_URL)")
+        return
     _ctx = _ssl.create_default_context()
     _ctx.check_hostname = False
     _ctx.verify_mode = _ssl.CERT_NONE
@@ -773,10 +820,22 @@ def main():
 
     threading.Thread(target=_spin, daemon=True, name="perception_spin").start()
 
-    # Start WebSocket ASR server in a separate thread
-    threading.Thread(target=_start_ws_thread, args=(ws_port,), daemon=True, name="ws_asr").start()
+    # Start WebSocket ASR server only when ASR is enabled (or explicitly opted in)
+    if _should_start_ws_asr(cfg):
+        threading.Thread(target=_start_ws_thread, args=(ws_port,), daemon=True, name="ws_asr").start()
+    else:
+        log.info("WebSocket ASR server skipped (asr plugin disabled)")
 
-    _start_registration(mcp_port, "Perception Stack", "perception")
+    if _should_start_registration(cfg):
+        reg_cfg = cfg.get("registration")
+        reg_url = (
+            os.environ.get("AGENT_CORE_URL")
+            if "AGENT_CORE_URL" in os.environ
+            else (reg_cfg.get("url") if isinstance(reg_cfg, dict) and "url" in reg_cfg else None)
+        )
+        _start_registration(mcp_port, "Perception Stack", "perception", agent_core_url=reg_url)
+    else:
+        log.info("agent-core registration skipped (disabled by config/env)")
 
     server = ThreadingHTTPServer(("", mcp_port), make_handler())
     log.info(f"MCP server → http://0.0.0.0:{mcp_port}")

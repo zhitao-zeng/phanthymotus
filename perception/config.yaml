@@ -1,5 +1,10 @@
 mcp_port: 15720
 
+# Agent-core registration heartbeat. Disabled in standalone VOP eval mode where
+# no agent-core runs on localhost:15678 (avoids 5s Connection refused retry loop).
+registration:
+  enabled: false
+
 # File intake (POST /file/upload). agent-core proxies browser and LLM uploads
 # here; this service writes them somewhere it can see and returns the absolute
 # path **inside this container**, so the two containers need no shared mount.

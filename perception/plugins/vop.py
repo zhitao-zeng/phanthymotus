@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -195,6 +196,127 @@ def color_triple(h_mean: float, s_mean: float, v_mean: float) -> str:
             f"{dominant_hue(h_mean, s_mean, v_mean)}")
 
 
+_COLOR_CHUNK_ROWS = 64
+_cv2_threads_applied: Optional[tuple[int, int]] = None
+
+
+def _configure_cv2_threads(cv2_mod) -> Optional[int]:
+    """Converge OpenCV's internal thread pool (default 1 via VOP_CV2_NUM_THREADS)."""
+    global _cv2_threads_applied
+    set_num_threads = getattr(cv2_mod, "setNumThreads", None)
+    if set_num_threads is None:
+        return None
+    raw = os.environ.get("VOP_CV2_NUM_THREADS", "1").strip()
+    try:
+        n_threads = max(0, int(raw))
+    except ValueError:
+        n_threads = 1
+    key = (id(cv2_mod), n_threads)
+    if _cv2_threads_applied == key:
+        return n_threads
+    try:
+        set_num_threads(n_threads)
+        _cv2_threads_applied = key
+    except Exception as exc:
+        log.debug("[vop] cv2.setNumThreads(%d) failed: %s", n_threads, exc)
+    return n_threads
+
+
+def _chunked_hsv_mean(
+    region: np.ndarray,
+    cv2_mod,
+    chunk_rows: int = _COLOR_CHUNK_ROWS,
+) -> tuple[float, float, float]:
+    """Compute exact float64 mean (H, S, V) over a BGR ROI in 64-row chunks.
+
+    Uses ``cv2.cvtColor`` per strip + native C++ ``cv2.sumElems`` float64
+    accumulation so full-frame / 4K boxes never materialize a full-ROI HSV or
+    float32 copy (~119 MiB on 4K -> ~0.7 MiB peak).
+    """
+    height, width = region.shape[:2]
+    total = float(height * width)
+    h_sum = 0.0
+    s_sum = 0.0
+    v_sum = 0.0
+    sum_elems = getattr(cv2_mod, "sumElems", None)
+    for y0 in range(0, height, chunk_rows):
+        sub_hsv = cv2_mod.cvtColor(region[y0:y0 + chunk_rows], cv2_mod.COLOR_BGR2HSV)
+        if sum_elems is not None:
+            c0, c1, c2 = sum_elems(sub_hsv)[:3]
+        else:
+            sums = sub_hsv.reshape(-1, 3).sum(axis=0, dtype=np.float64)
+            c0, c1, c2 = float(sums[0]), float(sums[1]), float(sums[2])
+        h_sum += float(c0)
+        s_sum += float(c1)
+        v_sum += float(c2)
+    return h_sum / total, s_sum / total, v_sum / total
+
+
+def _chunk_mean_and_var(arr: np.ndarray, cv2_mod) -> tuple[np.ndarray, np.ndarray]:
+    """Return (mean[3], var[3]) in float64 for a 3-channel uint8 strip."""
+    mean_stddev = getattr(cv2_mod, "meanStdDev", None)
+    if mean_stddev is not None:
+        m, sd = mean_stddev(arr)
+        m64 = np.asarray(m, dtype=np.float64).reshape(3)
+        sd64 = np.asarray(sd, dtype=np.float64).reshape(3)
+        return m64, sd64 * sd64
+    flat = arr.reshape(-1, 3).astype(np.float64)
+    return flat.mean(axis=0), flat.var(axis=0)
+
+
+def _combine_chan_stats(
+    count: float,
+    mean: np.ndarray,
+    m2: np.ndarray,
+    chunk_count: float,
+    chunk_mean: np.ndarray,
+    chunk_var: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Combine (count, mean, M2) with a new strip via Chan's parallel formula."""
+    if count == 0.0:
+        return chunk_count, chunk_mean.copy(), chunk_var * chunk_count
+    new_count = count + chunk_count
+    delta = chunk_mean - mean
+    mean = mean + delta * (chunk_count / new_count)
+    m2 = m2 + chunk_var * chunk_count + (delta * delta) * (count * chunk_count / new_count)
+    return new_count, mean, m2
+
+
+def _chunked_rgb_hsv_stats(
+    region: np.ndarray,
+    cv2_mod,
+    chunk_rows: int = _COLOR_CHUNK_ROWS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute float64 (rgb_mean, rgb_var, hsv_mean, hsv_var) in 64-row chunks."""
+    height, width = region.shape[:2]
+    bgr_count = 0.0
+    bgr_mean = np.zeros(3, dtype=np.float64)
+    bgr_m2 = np.zeros(3, dtype=np.float64)
+    hsv_count = 0.0
+    hsv_mean = np.zeros(3, dtype=np.float64)
+    hsv_m2 = np.zeros(3, dtype=np.float64)
+
+    for y0 in range(0, height, chunk_rows):
+        sub_bgr = region[y0:y0 + chunk_rows]
+        m_px = float(sub_bgr.shape[0] * width)
+
+        mb, vb = _chunk_mean_and_var(sub_bgr, cv2_mod)
+        bgr_count, bgr_mean, bgr_m2 = _combine_chan_stats(
+            bgr_count, bgr_mean, bgr_m2, m_px, mb, vb
+        )
+
+        sub_hsv = cv2_mod.cvtColor(sub_bgr, cv2_mod.COLOR_BGR2HSV)
+        mh, vh = _chunk_mean_and_var(sub_hsv, cv2_mod)
+        hsv_count, hsv_mean, hsv_m2 = _combine_chan_stats(
+            hsv_count, hsv_mean, hsv_m2, m_px, mh, vh
+        )
+
+    rgb_mean = bgr_mean[::-1]
+    rgb_var = np.maximum(0.0, bgr_m2[::-1] / bgr_count)
+    hsv_var = np.maximum(0.0, hsv_m2 / hsv_count)
+    return rgb_mean, rgb_var, hsv_mean, hsv_var
+
+
 def color_stats(frame_bgr, bbox=None) -> dict:
     """RGB/HSV mean and variance for a BGR frame or one box inside it.
 
@@ -206,13 +328,11 @@ def color_stats(frame_bgr, bbox=None) -> dict:
     """
     import cv2
 
+    _configure_cv2_threads(cv2)
     region = _region(frame_bgr, bbox)
     if region is None:
         return {}
-    rgb = region[:, :, ::-1].reshape(-1, 3).astype(np.float32)
-    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.float32)
-    rgb_mean, rgb_var = rgb.mean(axis=0), rgb.var(axis=0)
-    hsv_mean, hsv_var = hsv.mean(axis=0), hsv.var(axis=0)
+    rgb_mean, rgb_var, hsv_mean, hsv_var = _chunked_rgb_hsv_stats(region, cv2)
     h, sat, val = (float(v) for v in hsv_mean)
     return {
         "rgb_mean": [round(float(v), 1) for v in rgb_mean],
@@ -279,12 +399,11 @@ def color_block(frame_bgr, bbox, level: str) -> dict:
 
     import cv2
 
+    _configure_cv2_threads(cv2)
     region = _region(frame_bgr, bbox)
     if region is None:
         return {}
-    h, s, v = (float(x) for x in
-               cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-                  .reshape(-1, 3).astype(np.float32).mean(axis=0))
+    h, s, v = _chunked_hsv_mean(region, cv2)
     return {"color": color_triple(h, s, v), "brightness": round(v, 1)}
 
 
@@ -506,26 +625,47 @@ class _VOPNode(Node):
         import cv2
         from plugins.vision_runtime import decode_detections
 
+        _configure_cv2_threads(cv2)
         while not self._stop_event.is_set():
             try:
                 jpeg_bytes = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
-            started = time.time()
             try:
-                frame = cv2.imdecode(
-                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
-                )
-                if frame is None:
-                    continue
-                outputs, meta = self._model.infer(frame)
-                boxes, scores, classes = decode_detections(
-                    outputs, meta, self._confidence
-                )
-                objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started)
+                self._process_frame(jpeg_bytes, cv2, decode_detections)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
+            finally:
+                jpeg_bytes = None
+
+    def _process_frame(self, jpeg_bytes, cv2_mod, decode_detections) -> bool:
+        """Decode, infer, extract objects, and publish a single frame.
+
+        Isolating per-frame buffers inside a dedicated call frame (and clearing
+        references as soon as each stage finishes) guarantees zero retention of
+        decoded BGR images or JPEG bytes across queue idle waits and zero
+        overlap between consecutive frames.
+        """
+        started = time.time()
+        frame = cv2_mod.imdecode(
+            np.frombuffer(jpeg_bytes, np.uint8), cv2_mod.IMREAD_COLOR
+        )
+        jpeg_bytes = None
+        if frame is None:
+            return False
+        outputs, meta = self._model.infer(frame)
+        boxes, scores, classes = decode_detections(
+            outputs, meta, self._confidence
+        )
+        outputs = None
+        meta = None
+        objects = self._extract_objects(boxes, scores, classes, frame)
+        frame = None
+        boxes = None
+        scores = None
+        classes = None
+        self._publish_objects(objects, started)
+        return True
 
     def _class_name(self, cls_id: int) -> str:
         """Resolve a class id through the engine's frozen vocabulary.
@@ -621,6 +761,9 @@ class VideoObjectPerceptionPlugin:
         # cold start reports how far along it is instead of a fixed sentence.
         self._model_load_status = None
         self._model_lock = threading.Lock()
+        self._loader_id = (
+            f"{os.getpid()}:{os.environ.get('MCP_PORT', '15720')}:{uuid.uuid4().hex[:12]}"
+        )
         self._nodes: dict[str, _VOPNode] = {}
         self._instance_configs: dict[str, dict] = {}  # per-instance config overrides
         # What the camera feeding each instance said about its optics
@@ -742,6 +885,7 @@ class VideoObjectPerceptionPlugin:
                 cv2.imshow = lambda *a, **k: None
                 cv2.waitKey = lambda *a, **k: 0
                 cv2.destroyAllWindows = lambda *a, **k: None
+            _configure_cv2_threads(cv2)
 
             from plugins.vision_runtime import VisionEngineSession
 
@@ -756,10 +900,11 @@ class VideoObjectPerceptionPlugin:
                             "was readable — detections will be labelled by index")
             log.info(
                 "[vop] engine loaded: model=%s input=%s onnx_sha256=%s "
-                "engine_path=%s engine_sha256=%s confidence=%.2f vocab_len=%d",
+                "policy=%s engine_path=%s engine_sha256=%s confidence=%.2f vocab_len=%d",
                 self._model_name,
                 self._model.input_size,
                 provenance.get("onnx_sha256", "prebuilt"),
+                provenance.get("policy_digest", "prebuilt"),
                 provenance.get("engine_path", ""),
                 provenance.get("engine_sha256", "unknown"),
                 self._confidence,
@@ -767,11 +912,98 @@ class VideoObjectPerceptionPlugin:
             )
 
     @staticmethod
-    def _resolve_trt_cache_dir(onnx_sha12: str, model_dir: str) -> str:
+    def _is_dev_shm_path(path: str) -> bool:
+        norm = os.path.normpath(os.path.abspath(path))
+        real = os.path.realpath(norm)
+        return (
+            norm == "/dev/shm"
+            or norm.startswith("/dev/shm/")
+            or real == "/dev/shm"
+            or real.startswith("/dev/shm/")
+        )
+
+    @staticmethod
+    def _shm_cleanup_after() -> int:
+        raw = os.environ.get("VOP_TRT_SHM_CLEANUP_AFTER", "10").strip()
+        if not raw:
+            return 10
+        try:
+            return int(raw)
+        except ValueError:
+            return 10
+
+    @staticmethod
+    def _loaders_path_for(engine_path: str) -> str:
+        return f"{engine_path}.loaders.json"
+
+    @staticmethod
+    def _unlink_quiet(path: str) -> bool:
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            log.warning("[vop] could not unlink %s: %s", path, exc)
+            return False
+
+    def _record_shm_loader_and_maybe_cleanup(
+        self, shared_dir: str, shared_engine: str, engine_sha256: str
+    ) -> bool:
+        """Record a successful deserialization from /dev/shm cache and unlink
+        the cached .engine + .meta.json once VOP_TRT_SHM_CLEANUP_AFTER unique
+        loaders have finished. Must be called while holding build.lock.
+
+        Never auto-deletes when shared_dir is outside /dev/shm (e.g. local
+        disk model_dir or explicit disk cache). Keeps build.lock intact so any
+        late/restarting container cleanly observes a cache miss and rebuilds.
+        """
+        from utils.trt_onnx_builder import _atomic_write_json, meta_path_for
+
+        cleanup_after = self._shm_cleanup_after()
+        if cleanup_after <= 0 or not self._is_dev_shm_path(shared_dir):
+            return False
+
+        loaders_path = self._loaders_path_for(shared_engine)
+        loaders: list[str] = []
+        if os.path.isfile(loaders_path):
+            try:
+                with open(loaders_path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+                if (
+                    isinstance(data, dict)
+                    and data.get("engine_sha256") == engine_sha256
+                    and isinstance(data.get("loaders"), list)
+                ):
+                    loaders = [str(x) for x in data["loaders"]]
+            except (OSError, ValueError):
+                loaders = []
+
+        if self._loader_id not in loaders:
+            loaders.append(self._loader_id)
+
+        if len(loaders) >= cleanup_after:
+            self._unlink_quiet(shared_engine)
+            self._unlink_quiet(meta_path_for(shared_engine))
+            self._unlink_quiet(loaders_path)
+            log.info(
+                "[vop] freed /dev/shm TRT cache after %d/%d loaders: %s",
+                len(loaders), cleanup_after, shared_engine,
+            )
+            return True
+
+        _atomic_write_json(
+            loaders_path,
+            {"engine_sha256": engine_sha256, "loaders": loaders},
+        )
+        return False
+
+    @staticmethod
+    def _resolve_trt_cache_dir(cache_key: str, model_dir: str) -> str:
         """Select shared /dev/shm cache dir (for --ipc=host multi-container reuse),
         falling back to model_dir if /dev/shm is unavailable or unwritable."""
         explicit = os.environ.get("VOP_TRT_CACHE_DIR", "").strip()
-        candidates = [explicit] if explicit else [f"/dev/shm/vop_trt_cache_{onnx_sha12}"]
+        candidates = [explicit] if explicit else [f"/dev/shm/vop_trt_cache_{cache_key}"]
         for candidate in candidates:
             if not candidate:
                 continue
@@ -791,6 +1023,49 @@ class VideoObjectPerceptionPlugin:
                 )
         os.makedirs(model_dir, exist_ok=True)
         return model_dir
+
+    @staticmethod
+    def _resolve_prebuilt_load_lock_path(engine_path: str) -> str:
+        """Pick a cross-container lockfile for serializing prebuilt .engine
+        deserialization, falling back cleanly to the engine's directory when
+        /dev/shm is unavailable (no /dev/shm dependency for prebuilt bundles)."""
+        explicit = os.environ.get("VOP_TRT_CACHE_DIR", "").strip()
+        candidates = (
+            [os.path.join(explicit, "prebuilt_load.lock")]
+            if explicit
+            else [
+                "/dev/shm/vop_trt_prebuilt_load.lock",
+                os.path.join(os.path.dirname(os.path.abspath(engine_path)), "load.lock"),
+            ]
+        )
+        for candidate in candidates:
+            try:
+                parent = os.path.dirname(candidate)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(candidate, "a+b"):
+                    pass
+                return candidate
+            except OSError:
+                continue
+        fallback = os.path.join(os.path.dirname(os.path.abspath(engine_path)), "load.lock")
+        os.makedirs(os.path.dirname(fallback), exist_ok=True)
+        return fallback
+
+    def _deserialize_serialized(self, session_cls, engine_path: str):
+        """Deserialize a prebuilt/explicit .engine under a cross-container lock
+        so multi-container startups never hit concurrent CUDA load spikes."""
+        lock_path = self._resolve_prebuilt_load_lock_path(engine_path)
+        with open(lock_path, "a+b") as lock_file:
+            if fcntl is not None:
+                log.info(f"[vop] acquiring TRT prebuilt load lock: {lock_path}")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                log.info(f"[vop] deserializing prebuilt engine (serialized): {engine_path}")
+                return session_cls(engine_path)
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _copy_file_atomic(src: str, dst: str, expected_sha256: Optional[str] = None) -> None:
@@ -823,6 +1098,9 @@ class VideoObjectPerceptionPlugin:
     @staticmethod
     def _run_trt_onnx_builder(onnx_path: str, engine_path: str, onnx_sha256: str) -> None:
         """Build TensorRT engine in an isolated subprocess so builder RAM is freed on exit."""
+        from utils.trt_onnx_builder import resolve_build_policy
+
+        policy = resolve_build_policy(fp16=True)
         perception_root = str(Path(__file__).resolve().parents[1])
         cmd = [
             sys.executable,
@@ -835,6 +1113,10 @@ class VideoObjectPerceptionPlugin:
             "--onnx-sha256",
             str(onnx_sha256),
             "--fp16",
+            "--workspace-mb",
+            str(policy["workspace_mb"]),
+            "--opt-level",
+            str(policy["opt_level"]),
         ]
         log.info("[vop] spawning isolated TRT builder subprocess: %s", " ".join(cmd))
         proc = subprocess.run(
@@ -880,10 +1162,14 @@ class VideoObjectPerceptionPlugin:
     def _load_engine_session(self, session_cls):
         """Resolve (or serially build from ONNX) and deserialize VisionEngineSession.
 
-        For ONNX-backed bundles (e.g. JP6.1 e864), acquires a shared `/dev/shm`
-        file lock across BOTH leader build / follower cache reuse AND
-        `VisionEngineSession` deserialization so multi-container launches never
-        suffer concurrent builder or deserialization memory spikes.
+        Every container independently deserializes its own TensorRT engine and
+        CUDA context via ``session_cls`` (no cross-container inference proxy or
+        shared CUDA context). For ONNX-backed bundles (e.g. JP6.1 e864),
+        acquires a shared lock across leader build / follower cache reuse AND
+        direct deserialization from the verified cache path (zero local
+        overlayfs copy), then releases ephemeral ``/dev/shm`` cache files once
+        all expected loaders finish. Prebuilt ``.engine`` bundles also serialize
+        deserialization and require no ``/dev/shm`` engine storage.
         """
         configured = (self._model_name or "").strip()
         if configured.endswith(".engine") and os.path.isfile(configured):
@@ -891,7 +1177,8 @@ class VideoObjectPerceptionPlugin:
                 os.path.join(os.path.dirname(configured), "vocab.json")
             )
             log.info(f"[vop] loading configured engine: {configured}")
-            return session_cls(configured), vocab, {"engine_path": configured}
+            session = self._deserialize_serialized(session_cls, configured)
+            return session, vocab, {"engine_path": configured}
 
         from utils.model_downloader import (
             VOP_MODEL_BUNDLES,
@@ -905,11 +1192,14 @@ class VideoObjectPerceptionPlugin:
         entry = VOP_MODEL_BUNDLES[key]
         files = entry["files"]
 
-        # Prebuilt `.engine` bundle (e.g. JP5.11): preserve existing path.
+        # Prebuilt `.engine` bundle (e.g. JP5.11 or future prebuilt JP6.1):
+        # no /dev/shm cache needed; still serialize deserialization across
+        # containers to prevent simultaneous peak CUDA load spikes.
         if any(name.endswith(".engine") for name in files):
             engine_path, vocab = self._resolve_engine()
             log.info(f"[vop] loading prebuilt engine: {engine_path}")
-            return session_cls(engine_path), vocab, {"engine_path": engine_path}
+            session = self._deserialize_serialized(session_cls, engine_path)
+            return session, vocab, {"engine_path": engine_path}
 
         onnx_items = [(n, m) for n, m in files.items() if n.endswith(".onnx")]
         if not onnx_items:
@@ -924,42 +1214,56 @@ class VideoObjectPerceptionPlugin:
 
         from utils.tensorrt_runtime import tensorrt_version
         from utils.trt_onnx_builder import (
-            meta_path_for,
-            sha256_file,
+            compute_build_policy_digest,
+            resolve_build_policy,
             validate_engine_cache,
         )
 
         trt_ver = tensorrt_version()
         trt_tag = re.sub(r"[^0-9A-Za-z._-]+", "_", trt_ver).strip("_") or "unknown"
-        engine_filename = f"detector_{onnx_sha12}_trt{trt_tag}.engine"
+        policy = resolve_build_policy(fp16=True)
+        policy_digest = compute_build_policy_digest(
+            onnx_sha256,
+            trt_ver,
+            fp16=policy["fp16"],
+            opt_level=policy["opt_level"],
+            workspace_mb=policy["workspace_mb"],
+            fp32_policy_version=policy["fp32_policy_version"],
+        )
+        cache_key = f"{onnx_sha12}_{policy_digest}"
+        engine_filename = f"detector_{onnx_sha12}_trt{trt_tag}_p{policy_digest}.engine"
 
         model_dir = require_models_subpath(
             os.environ.get("VOP_MODEL_DIR", "/models/vop")
         )
         os.makedirs(model_dir, exist_ok=True)
-        shared_dir = self._resolve_trt_cache_dir(onnx_sha12, model_dir)
+        shared_dir = self._resolve_trt_cache_dir(cache_key, model_dir)
         shared_engine = os.path.join(shared_dir, engine_filename)
         shared_vocab = os.path.join(shared_dir, "vocab.json")
-        local_engine = os.path.join(model_dir, engine_filename)
         lock_path = os.path.join(shared_dir, "build.lock")
 
         progress_cb, _ = fetch_status(
             lambda text: setattr(self, "_model_load_status", text), "vop-e864"
         )
 
+        shm_cleaned = False
         with open(lock_path, "a+b") as lock_file:
             if fcntl is not None:
                 log.info(f"[vop] acquiring TRT build/load lock: {lock_path}")
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 meta = validate_engine_cache(
-                    shared_engine, onnx_sha256, trt_ver, verify_sha256=True
+                    shared_engine,
+                    onnx_sha256,
+                    trt_ver,
+                    expected_policy_digest=policy_digest,
+                    verify_sha256=True,
                 )
                 if meta is None:
                     log.info(
-                        "[vop] TRT cache miss in %s (onnx=%s, trt=%s); "
+                        "[vop] TRT cache miss in %s (onnx=%s, trt=%s, policy=%s); "
                         "leader downloading ONNX and building engine",
-                        shared_dir, onnx_sha12, trt_ver,
+                        shared_dir, onnx_sha12, trt_ver, policy_digest,
                     )
                     paths = ensure_vop_model(
                         model_dir, family=key, progress_cb=progress_cb
@@ -976,10 +1280,15 @@ class VideoObjectPerceptionPlugin:
                             vocab_path, shared_vocab, vocab_meta.get("sha256")
                         )
 
+                    self._unlink_quiet(self._loaders_path_for(shared_engine))
                     self._model_load_status = "正在构建 TensorRT 引擎 …"
                     self._run_trt_onnx_builder(onnx_path, shared_engine, onnx_sha256)
                     meta = validate_engine_cache(
-                        shared_engine, onnx_sha256, trt_ver, verify_sha256=True
+                        shared_engine,
+                        onnx_sha256,
+                        trt_ver,
+                        expected_policy_digest=policy_digest,
+                        verify_sha256=True,
                     )
                     if meta is None:
                         raise RuntimeError(
@@ -995,37 +1304,22 @@ class VideoObjectPerceptionPlugin:
                 else:
                     log.info(
                         "[vop] follower reusing verified TRT engine cache %s "
-                        "(sha256=%s, skipping ONNX download & build)",
-                        shared_engine, meta["engine_sha256"][:12],
+                        "(sha256=%s, policy=%s, skipping ONNX download & build)",
+                        shared_engine, meta["engine_sha256"][:12], policy_digest,
                     )
                     vocab_path = self._ensure_local_vocab(
                         key, entry, model_dir, shared_vocab
                     )
 
-                # Copy shared engine to container-local model_dir if distinct.
-                if os.path.abspath(shared_engine) != os.path.abspath(local_engine):
-                    need_copy = True
-                    if os.path.isfile(local_engine):
-                        try:
-                            sz, sha = sha256_file(local_engine)
-                            if sz == meta["engine_bytes"] and sha == meta["engine_sha256"]:
-                                need_copy = False
-                        except OSError:
-                            need_copy = True
-                    if need_copy:
-                        self._copy_file_atomic(
-                            shared_engine, local_engine, meta["engine_sha256"]
-                        )
-                    shared_meta_file = meta_path_for(shared_engine)
-                    if os.path.isfile(shared_meta_file):
-                        self._copy_file_atomic(
-                            shared_meta_file, meta_path_for(local_engine)
-                        )
+                # Deserialize directly from the verified shared cache path
+                # inside the lock (no redundant per-container copy to model_dir,
+                # and no simultaneous multi-container CUDA load spikes).
+                log.info(f"[vop] deserializing engine directly (serialized): {shared_engine}")
+                session = session_cls(shared_engine)
 
-                # Deserialize inside the shared lock to avoid simultaneous
-                # multi-container CUDA deserialization memory spikes.
-                log.info(f"[vop] deserializing engine (serialized): {local_engine}")
-                session = session_cls(local_engine)
+                shm_cleaned = self._record_shm_loader_and_maybe_cleanup(
+                    shared_dir, shared_engine, meta["engine_sha256"]
+                )
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -1033,9 +1327,11 @@ class VideoObjectPerceptionPlugin:
         vocab = self._read_vocab(vocab_path)
         provenance = {
             "onnx_sha256": onnx_sha256,
-            "engine_path": local_engine,
+            "engine_path": shared_engine,
             "engine_sha256": meta["engine_sha256"],
             "trt_version": trt_ver,
+            "policy_digest": policy_digest,
+            "shm_cleaned": shm_cleaned,
         }
         return session, vocab, provenance
 
@@ -1109,8 +1405,10 @@ class VideoObjectPerceptionPlugin:
 
         import cv2
 
+        _configure_cv2_threads(cv2)
         started = time.time()
         frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        data = None
         if frame is None:
             return BadInput(
                 "could not decode that file as an image — check it is a real "
@@ -1130,6 +1428,8 @@ class VideoObjectPerceptionPlugin:
 
         outputs, meta = model.infer(frame)
         boxes, scores, classes = decode_detections(outputs, meta, confidence)
+        outputs = None
+        meta = None
 
         # Same shape the stream publishes, so a consumer written against
         # {topic}/objects needs no second parser — plus the pixel box, which a
@@ -1149,6 +1449,8 @@ class VideoObjectPerceptionPlugin:
                 "bbox": [round(float(v), 1) for v in (x1, y1, x2, y2)],
                 "color": color_stats(frame, (x1, y1, x2, y2)),
             })
+        frame_color = color_stats(frame)
+        frame = None
 
         # Echo onto the card's output topic when one is running, so a topic-less
         # card wired into the canvas actually shows data flowing — which is the
@@ -1173,7 +1475,7 @@ class VideoObjectPerceptionPlugin:
             "objects": objects,
             # Whole-frame statistics: an empty room has no boxes, but a
             # lights-on check still needs a brightness number to read.
-            "frame_color": color_stats(frame),
+            "frame_color": frame_color,
         }
         return result
 

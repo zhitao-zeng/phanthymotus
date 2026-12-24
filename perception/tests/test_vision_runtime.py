@@ -108,6 +108,91 @@ def test_blob_honours_the_engine_dtype():
     assert to_blob(canvas, np.float16).dtype == np.float16
 
 
+def test_letterbox_reuses_caller_canvas_across_aspect_ratios():
+    """Pre-allocated canvas must be reused in-place without leaking stale borders."""
+    buf = np.zeros((640, 640, 3), dtype=np.uint8)
+
+    landscape = np.full((320, 640, 3), 200, dtype=np.uint8)
+    c1, m1 = letterbox(landscape, 640, 640, out=buf)
+    ref1, _ = letterbox(landscape, 640, 640)
+    assert c1 is buf
+    assert np.array_equal(c1, ref1)
+    assert (c1[0] == PAD_VALUE).all()
+
+    # Now feed a portrait frame into the SAME buffer: previously non-pad left/right
+    # columns must be restored to PAD_VALUE.
+    portrait = np.full((640, 320, 3), 50, dtype=np.uint8)
+    c2, m2 = letterbox(portrait, 640, 640, out=buf)
+    ref2, _ = letterbox(portrait, 640, 640)
+    assert c2 is buf
+    assert np.array_equal(c2, ref2)
+    assert (c2[:, 0] == PAD_VALUE).all()
+    assert m1.orig_w == 640 and m2.orig_w == 320
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_to_blob_reuses_caller_buffer_bit_identically(dtype):
+    rng = np.random.default_rng(123)
+    canvas = rng.integers(0, 256, size=(128, 128, 3), dtype=np.uint8)
+    out = np.empty((1, 3, 128, 128), dtype=dtype)
+    reused = to_blob(canvas, dtype, out=out)
+    fresh = to_blob(canvas, dtype)
+    assert reused is out
+    assert reused.flags.c_contiguous
+    assert np.array_equal(reused, fresh)
+
+
+def test_vision_engine_session_reuses_canvas_and_blob_buffers(monkeypatch):
+    """VisionEngineSession.infer must reuse its fixed canvas & blob buffers
+    and produce outputs identical to fresh letterbox()+to_blob()."""
+    import utils.tensorrt_runtime as trt_rt
+
+    seen_blob_ids = []
+    seen_blob_copies = []
+
+    class _FakeTRTEngine:
+        def __init__(self, path, device_id=0):
+            self.path = str(path)
+            self.input_shape = (1, 3, 64, 64)
+            self.optimization_shape = (1, 3, 64, 64)
+            self.input_dtype = np.float32
+            self.output_names = ["output0"]
+            self.metadata = {}
+            self.closed = False
+
+        def infer(self, blob):
+            seen_blob_ids.append(id(blob))
+            seen_blob_copies.append(blob.copy())
+            return [np.zeros((1, 1, 6), dtype=np.float32)]
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(trt_rt, "TensorRTEngine", _FakeTRTEngine)
+    session = VisionEngineSession("/tmp/fake.engine")
+    canvas_id = id(session._canvas)
+    blob_id = id(session._blob)
+
+    rng = np.random.default_rng(9)
+    frames = [
+        rng.integers(0, 256, size=(48, 80, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(80, 48, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8),
+    ]
+    for frame in frames:
+        _outs, meta = session.infer(frame)
+        ref_canvas, ref_meta = letterbox(frame, 64, 64)
+        ref_blob = to_blob(ref_canvas, np.float32)
+        assert id(session._canvas) == canvas_id
+        assert id(session._blob) == blob_id
+        assert np.array_equal(seen_blob_copies[-1], ref_blob)
+        assert (meta.scale, meta.pad_x, meta.pad_y) == (ref_meta.scale, ref_meta.pad_x, ref_meta.pad_y)
+
+    assert seen_blob_ids == [blob_id, blob_id, blob_id]
+    session.close()
+    assert session._canvas is None and session._blob is None
+
+
 # ── detection decoding ───────────────────────────────────────────────────────
 
 def _rows(*entries):

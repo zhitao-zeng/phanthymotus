@@ -6,8 +6,12 @@ so 100% of TensorRT's ONNX parser, tactic timing, and builder host/device memory
 is returned to the OS immediately upon exit before inference sessions load.
 
 Key safety guarantees:
-- Bounded workspace memory pool (default 512 MiB, retry fallback 256 MiB) and
-  optimization level 2 to fit 7.44 GiB Orin NX boxes with multi-container load.
+- Bounded workspace memory pool (default 384 MiB, retry fallback 256 MiB) and
+  optimization level 1 to fit 7.44 GiB Orin NX boxes with fast cold-start build
+  under multi-container load.
+- Deterministic policy digest covering (onnx_sha256, trt_version, fp16,
+  opt_level, workspace_mb, fp32_policy_version) so policy changes never
+  silently reuse an incompatible cached engine.
 - FP16 with surgical FP32 precision constraints (PREFER_PRECISION_CONSTRAINTS)
   protecting high-dynamic-range ops (Normalization, Softmax, Reduce, GridSample,
   Sqrt/Recip/Exp/Log, Div/Pow, plus decoder/vote/enc_score_head float ops).
@@ -31,9 +35,10 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-DEFAULT_WORKSPACE_MB = 512
+DEFAULT_WORKSPACE_MB = 384
 FALLBACK_WORKSPACE_MB = 256
-DEFAULT_OPT_LEVEL = 2
+DEFAULT_OPT_LEVEL = 1
+FP32_POLICY_VERSION = "e864-fp32-v1"
 
 # Subgraph name fragments identified by FP16 activation-range audit on dual-branch
 # OV-DEIM-M + YOLOE26s (e864): decoder RMSNorm Pow hits 1.62e6 (>65504 FP16 max),
@@ -69,11 +74,69 @@ def meta_path_for(engine_path: str | Path) -> str:
     return f"{engine_path}.meta.json"
 
 
+def resolve_build_policy(
+    *,
+    fp16: bool = True,
+    workspace_mb: int | None = None,
+    opt_level: int | None = None,
+    fp32_policy_version: str = FP32_POLICY_VERSION,
+) -> dict[str, Any]:
+    """Resolve effective TRT build settings from explicit overrides or env vars."""
+    ws_mb = (
+        int(workspace_mb)
+        if workspace_mb is not None
+        else int(os.environ.get("VOP_TRT_WORKSPACE_MB", str(DEFAULT_WORKSPACE_MB)))
+    )
+    opt_lvl = (
+        int(opt_level)
+        if opt_level is not None
+        else int(os.environ.get("VOP_TRT_OPT_LEVEL", str(DEFAULT_OPT_LEVEL)))
+    )
+    return {
+        "fp16": bool(fp16),
+        "workspace_mb": ws_mb,
+        "opt_level": opt_lvl,
+        "fp32_policy_version": str(fp32_policy_version),
+    }
+
+
+def compute_build_policy_digest(
+    onnx_sha256: str,
+    trt_version: str,
+    *,
+    fp16: bool = True,
+    opt_level: int | None = None,
+    workspace_mb: int | None = None,
+    fp32_policy_version: str = FP32_POLICY_VERSION,
+) -> str:
+    """Return a short deterministic digest covering all cache-affecting build knobs."""
+    policy = resolve_build_policy(
+        fp16=fp16,
+        workspace_mb=workspace_mb,
+        opt_level=opt_level,
+        fp32_policy_version=fp32_policy_version,
+    )
+    canonical = json.dumps(
+        {
+            "onnx_sha256": str(onnx_sha256),
+            "trt_version": str(trt_version),
+            "fp16": policy["fp16"],
+            "opt_level": policy["opt_level"],
+            "workspace_mb": policy["workspace_mb"],
+            "fp32_policy_version": policy["fp32_policy_version"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:12]
+
+
 def validate_engine_cache(
     engine_path: str | Path,
     expected_onnx_sha256: str,
     expected_trt_version: str,
     *,
+    expected_policy_digest: str | None = None,
     verify_sha256: bool = True,
 ) -> dict[str, Any] | None:
     """Return validated metadata dict if engine + .meta.json match, else None."""
@@ -91,6 +154,9 @@ def validate_engine_cache(
         return None
     if meta.get("trt_version") != expected_trt_version:
         return None
+    if expected_policy_digest is not None:
+        if meta.get("policy_digest") != expected_policy_digest:
+            return None
     expected_bytes = meta.get("engine_bytes")
     expected_sha = meta.get("engine_sha256")
     if not isinstance(expected_bytes, int) or expected_bytes <= 0 or not expected_sha:
@@ -346,15 +412,21 @@ def build_engine_from_onnx(
         )
 
     trt_version = str(getattr(trt, "__version__", "unknown"))
-    ws_mb = (
-        int(workspace_mb)
-        if workspace_mb is not None
-        else int(os.environ.get("VOP_TRT_WORKSPACE_MB", str(DEFAULT_WORKSPACE_MB)))
+    policy = resolve_build_policy(
+        fp16=fp16,
+        workspace_mb=workspace_mb,
+        opt_level=opt_level,
+        fp32_policy_version=FP32_POLICY_VERSION,
     )
-    opt_lvl = (
-        int(opt_level)
-        if opt_level is not None
-        else int(os.environ.get("VOP_TRT_OPT_LEVEL", str(DEFAULT_OPT_LEVEL)))
+    ws_mb = policy["workspace_mb"]
+    opt_lvl = policy["opt_level"]
+    policy_digest = compute_build_policy_digest(
+        actual_onnx_sha,
+        trt_version,
+        fp16=fp16,
+        opt_level=opt_lvl,
+        workspace_mb=ws_mb,
+        fp32_policy_version=FP32_POLICY_VERSION,
     )
 
     verbose = os.environ.get("VOP_TRT_VERBOSE", "").strip().lower() in ("1", "true", "yes")
@@ -452,7 +524,10 @@ def build_engine_from_onnx(
         "engine_bytes": engine_bytes,
         "fp16": bool(fp16),
         "workspace_mb": used_ws_mb,
+        "requested_workspace_mb": ws_mb,
         "opt_level": opt_lvl,
+        "fp32_policy_version": FP32_POLICY_VERSION,
+        "policy_digest": policy_digest,
         "total_layers": precision_stats["total_layers"],
         "fp32_protected_layers": precision_stats["fp32_protected_layers"],
         "fp32_protected_by_reason": precision_stats["by_reason"],
