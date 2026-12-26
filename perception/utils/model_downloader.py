@@ -1367,18 +1367,18 @@ _VOP_VOCAB = {
     "sha256": "5aaa0f34df07fff0037318c4100f40bf55b62beb439b89f60b6641924f17fd3b",
 }
 
-VOP_E864_BASE = os.environ.get(
-    "VOP_E864_MODEL_BASE_URL",
-    "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-e864-20261224-63a62b99",
+VOP_F682_BASE = os.environ.get(
+    "VOP_F682_MODEL_BASE_URL",
+    "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-f682-20261226-d0fcca69",
 )
 
 VOP_MODEL_BUNDLES = {
     "jp61": {
-        "base_url": VOP_E864_BASE,
+        "base_url": VOP_F682_BASE,
         "files": {
             "detector.onnx": {
-                "size": 112263791,
-                "sha256": "63a62b99db888a3a4a3f3f86402f23f3964059a234c82d25b51c9dfaa24a6f0a",
+                "size": 113908324,
+                "sha256": "d0fcca69de246729fb2e618612a468807f2cc830495ed7880bfbaa4a348499f8",
             },
             "vocab.json": {
                 "size": 3446,

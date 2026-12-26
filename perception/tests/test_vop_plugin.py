@@ -673,33 +673,33 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     assert "latency_ms" in published
 
 
-# ── e864 threshold & serial ONNX->TRT cache tests ────────────────────────────
+# ── f682 threshold & serial ONNX->TRT cache tests ────────────────────────────
 
-def test_default_confidence_is_023_everywhere():
-    """Config YAML, tool configSchema, and plugin fallback must all default to 0.23."""
+def test_default_confidence_is_0255_everywhere():
+    """Config YAML, tool configSchema, and plugin fallback must all default to 0.255."""
     import pathlib
     import yaml
 
     schema_default = vop_plugin.TOOLS[0]["configSchema"]["properties"]["confidence"]["default"]
-    assert schema_default == pytest.approx(0.23)
+    assert schema_default == pytest.approx(0.255)
 
     plugin, _ = _plugin(cfg={})
-    assert plugin._confidence == pytest.approx(0.23)
+    assert plugin._confidence == pytest.approx(0.255)
 
     cfg_path = pathlib.Path(__file__).resolve().parents[1] / "config.yaml"
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.23)
+    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.255)
 
 
 def test_confidence_threshold_applies_before_rounding(tmp_path):
-    """Score 0.229 must be dropped at conf=0.23 even though round(0.229, 2) == 0.23."""
+    """Score 0.254 must be dropped at conf=0.255; 0.2551 and 0.256 are kept."""
     rows = [
-        [10.0, 10.0, 40.0, 40.0, 0.229, 0],
-        [50.0, 10.0, 80.0, 40.0, 0.230, 1],
-        [90.0, 10.0, 120.0, 40.0, 0.231, 2],
+        [10.0, 10.0, 40.0, 40.0, 0.254, 0],
+        [50.0, 10.0, 80.0, 40.0, 0.2551, 1],
+        [90.0, 10.0, 120.0, 40.0, 0.256, 2],
     ]
     plugin, executor = _photo_plugin(tmp_path, rows=rows)
-    assert plugin._confidence == pytest.approx(0.23)
+    assert plugin._confidence == pytest.approx(0.255)
 
     # One-shot path
     res = plugin.dispatch("vop", {
@@ -708,7 +708,7 @@ def test_confidence_threshold_applies_before_rounding(tmp_path):
     assert res["ok"] is True
     assert res["count"] == 2
     assert [o["name"] for o in res["objects"]] == ["door", "forklift"]
-    assert [o["confidence"] for o in res["objects"]] == [0.23, 0.23]
+    assert [o["confidence"] for o in res["objects"]] == [0.26, 0.26]
 
     # Stream path
     node = _node_with(plugin, executor)

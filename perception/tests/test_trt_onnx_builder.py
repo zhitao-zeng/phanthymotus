@@ -369,13 +369,13 @@ def test_policy_digest_changes_for_every_build_policy_knob(monkeypatch):
 
 # ── bundle & private LAN direct-connect tests ────────────────────────────────
 
-def test_vop_jp61_bundle_points_to_e864_onnx_and_bypasses_proxy_for_lan():
+def test_vop_jp61_bundle_points_to_f682_onnx_and_bypasses_proxy_for_lan():
     jp61 = md.VOP_MODEL_BUNDLES["jp61"]
     assert "172.28.4.81:34567" in jp61["base_url"]
-    assert "vop-e864-20261224-63a62b99" in jp61["base_url"]
-    assert jp61["files"]["detector.onnx"]["size"] == 112263791
+    assert "vop-f682-20261226-d0fcca69" in jp61["base_url"]
+    assert jp61["files"]["detector.onnx"]["size"] == 113908324
     assert jp61["files"]["detector.onnx"]["sha256"] == (
-        "63a62b99db888a3a4a3f3f86402f23f3964059a234c82d25b51c9dfaa24a6f0a"
+        "d0fcca69de246729fb2e618612a468807f2cc830495ed7880bfbaa4a348499f8"
     )
     assert jp61["files"]["vocab.json"]["size"] == 3446
     assert jp61["files"]["vocab.json"]["sha256"] == (
