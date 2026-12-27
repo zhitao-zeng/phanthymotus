@@ -6,15 +6,15 @@ so 100% of TensorRT's ONNX parser, tactic timing, and builder host/device memory
 is returned to the OS immediately upon exit before inference sessions load.
 
 Key safety guarantees:
-- Bounded workspace memory pool (default 384 MiB, retry fallback 256 MiB) and
-  optimization level 1 to fit 7.44 GiB Orin NX boxes with fast cold-start build
-  under multi-container load.
-- Deterministic policy digest covering (onnx_sha256, trt_version, fp16,
+- Bounded workspace memory pool (default 96 MiB, floor 96 MiB matching the
+  verified TensorRT 10.4.0 build contract for 461c) and builder optimization
+  level 0 with FP16 enabled, TF32 explicitly cleared, and explicit FP32 I/O.
+- Deterministic policy digest covering (onnx_sha256, trt_version, fp16, tf32,
   opt_level, workspace_mb, fp32_policy_version) so policy changes never
   silently reuse an incompatible cached engine.
-- FP16 with surgical FP32 precision constraints (PREFER_PRECISION_CONSTRAINTS)
-  protecting high-dynamic-range ops (Normalization, Softmax, Reduce, GridSample,
-  Sqrt/Recip/Exp/Log, Div/Pow, plus decoder/vote/enc_score_head float ops).
+- Native FP16 policy (`461c-fp16-native-v1`, 0 per-layer FP32 overrides) by
+  default matching `jp6_build.py` / `TRT_INVESTIGATION.md`, while preserving
+  opt-in legacy `e864-fp32-v1` surgical FP32 precision constraints.
 - Strict dtype guard: NEVER overrides precision or output type on non-floating
   (INT32/INT64/BOOL) tensors.
 - Atomic writes (tmp -> fsync -> os.replace) for both engine and .meta.json,
@@ -36,10 +36,12 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-DEFAULT_WORKSPACE_MB = 384
-FALLBACK_WORKSPACE_MB = 256
-DEFAULT_OPT_LEVEL = 1
-FP32_POLICY_VERSION = "e864-fp32-v1"
+DEFAULT_WORKSPACE_MB = 96
+FALLBACK_WORKSPACE_MB = 96
+DEFAULT_OPT_LEVEL = 0
+DEFAULT_TF32 = False
+LEGACY_FP32_POLICY_VERSION = "e864-fp32-v1"
+FP32_POLICY_VERSION = "461c-fp16-native-v1"
 
 # Subgraph name fragments identified by FP16 activation-range audit on dual-branch
 # OV-DEIM-M + YOLOE26s (e864): decoder RMSNorm Pow hits 1.62e6 (>65504 FP16 max),
@@ -75,14 +77,32 @@ def meta_path_for(engine_path: str | Path) -> str:
     return f"{engine_path}.meta.json"
 
 
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def resolve_build_policy(
     *,
     fp16: bool = True,
+    tf32: bool | None = None,
     workspace_mb: int | None = None,
     opt_level: int | None = None,
-    fp32_policy_version: str = FP32_POLICY_VERSION,
+    fp32_policy_version: str | None = None,
 ) -> dict[str, Any]:
     """Resolve effective TRT build settings from explicit overrides or env vars."""
+    use_tf32 = (
+        bool(tf32)
+        if tf32 is not None
+        else _parse_bool_env("VOP_TRT_TF32", DEFAULT_TF32)
+    )
     ws_mb = (
         int(workspace_mb)
         if workspace_mb is not None
@@ -93,11 +113,17 @@ def resolve_build_policy(
         if opt_level is not None
         else int(os.environ.get("VOP_TRT_OPT_LEVEL", str(DEFAULT_OPT_LEVEL)))
     )
+    policy_ver = (
+        str(fp32_policy_version)
+        if fp32_policy_version is not None
+        else (os.environ.get("VOP_TRT_FP32_POLICY", "").strip() or FP32_POLICY_VERSION)
+    )
     return {
         "fp16": bool(fp16),
+        "tf32": use_tf32,
         "workspace_mb": ws_mb,
         "opt_level": opt_lvl,
-        "fp32_policy_version": str(fp32_policy_version),
+        "fp32_policy_version": policy_ver,
     }
 
 
@@ -106,13 +132,15 @@ def compute_build_policy_digest(
     trt_version: str,
     *,
     fp16: bool = True,
+    tf32: bool | None = None,
     opt_level: int | None = None,
     workspace_mb: int | None = None,
-    fp32_policy_version: str = FP32_POLICY_VERSION,
+    fp32_policy_version: str | None = None,
 ) -> str:
     """Return a short deterministic digest covering all cache-affecting build knobs."""
     policy = resolve_build_policy(
         fp16=fp16,
+        tf32=tf32,
         workspace_mb=workspace_mb,
         opt_level=opt_level,
         fp32_policy_version=fp32_policy_version,
@@ -122,6 +150,7 @@ def compute_build_policy_digest(
             "onnx_sha256": str(onnx_sha256),
             "trt_version": str(trt_version),
             "fp16": policy["fp16"],
+            "tf32": policy["tf32"],
             "opt_level": policy["opt_level"],
             "workspace_mb": policy["workspace_mb"],
             "fp32_policy_version": policy["fp32_policy_version"],
@@ -394,8 +423,10 @@ def build_engine_from_onnx(
     *,
     onnx_sha256: str | None = None,
     fp16: bool = True,
+    tf32: bool | None = None,
     workspace_mb: int | None = None,
     opt_level: int | None = None,
+    fp32_policy_version: str | None = None,
 ) -> dict[str, Any]:
     """Parse ONNX and build a serialized TensorRT engine with atomic write + metadata."""
     import tensorrt as trt
@@ -415,23 +446,30 @@ def build_engine_from_onnx(
     trt_version = str(getattr(trt, "__version__", "unknown"))
     policy = resolve_build_policy(
         fp16=fp16,
+        tf32=tf32,
         workspace_mb=workspace_mb,
         opt_level=opt_level,
-        fp32_policy_version=FP32_POLICY_VERSION,
+        fp32_policy_version=fp32_policy_version,
     )
+    use_tf32 = policy["tf32"]
     ws_mb = policy["workspace_mb"]
     opt_lvl = policy["opt_level"]
+    policy_ver = policy["fp32_policy_version"]
     policy_digest = compute_build_policy_digest(
         actual_onnx_sha,
         trt_version,
         fp16=fp16,
+        tf32=use_tf32,
         opt_level=opt_lvl,
         workspace_mb=ws_mb,
-        fp32_policy_version=FP32_POLICY_VERSION,
+        fp32_policy_version=policy_ver,
     )
 
     verbose = os.environ.get("VOP_TRT_VERBOSE", "").strip().lower() in ("1", "true", "yes")
     logger = trt.Logger(trt.Logger.INFO if verbose else trt.Logger.WARNING)
+    init_plugins = getattr(trt, "init_libnvinfer_plugins", None)
+    if callable(init_plugins):
+        init_plugins(logger, "")
     builder = trt.Builder(logger)
 
     flags = 0
@@ -454,11 +492,19 @@ def build_engine_from_onnx(
         )
 
     inputs_summary = [
-        (network.get_input(i).name, tuple(int(d) for d in network.get_input(i).shape))
+        (
+            network.get_input(i).name,
+            tuple(int(d) for d in network.get_input(i).shape),
+            str(getattr(network.get_input(i), "dtype", "")),
+        )
         for i in range(int(network.num_inputs))
     ]
     outputs_summary = [
-        (network.get_output(i).name, tuple(int(d) for d in network.get_output(i).shape))
+        (
+            network.get_output(i).name,
+            tuple(int(d) for d in network.get_output(i).shape),
+            str(getattr(network.get_output(i), "dtype", "")),
+        )
         for i in range(int(network.num_outputs))
     ]
     log.info(
@@ -471,13 +517,22 @@ def build_engine_from_onnx(
         "fp32_protected_layers": 0,
         "by_reason": {},
     }
-    if fp16:
+    apply_legacy_fp32_pins = bool(fp16) and policy_ver == LEGACY_FP32_POLICY_VERSION
+    if apply_legacy_fp32_pins:
         precision_stats = apply_fp32_precision_constraints(trt, network)
         log.info(
-            "[trt_onnx_builder] FP16 enabled with %d/%d FP32-protected layers: %s",
+            "[trt_onnx_builder] FP16 enabled with %d/%d legacy FP32-protected layers (%s): %s",
             precision_stats["fp32_protected_layers"],
             precision_stats["total_layers"],
+            policy_ver,
             precision_stats["by_reason"],
+        )
+    elif fp16:
+        log.info(
+            "[trt_onnx_builder] FP16 enabled with native graph precision "
+            "(policy=%s, tf32=%s, 0 per-layer FP32 overrides; explicit FP32 I/O preserved)",
+            policy_ver,
+            use_tf32,
         )
 
     def _run_build(try_ws_mb: int):
@@ -487,13 +542,21 @@ def build_engine_from_onnx(
             config.builder_optimization_level = opt_lvl
         if fp16:
             config.set_flag(trt.BuilderFlag.FP16)
-            prefer_flag = getattr(trt.BuilderFlag, "PREFER_PRECISION_CONSTRAINTS", None)
-            if prefer_flag is not None:
-                config.set_flag(prefer_flag)
+            if apply_legacy_fp32_pins:
+                prefer_flag = getattr(trt.BuilderFlag, "PREFER_PRECISION_CONSTRAINTS", None)
+                if prefer_flag is not None:
+                    config.set_flag(prefer_flag)
+        tf32_flag = getattr(trt.BuilderFlag, "TF32", None)
+        if tf32_flag is not None:
+            if use_tf32:
+                config.set_flag(tf32_flag)
+            elif hasattr(config, "clear_flag"):
+                config.clear_flag(tf32_flag)
         _configure_dynamic_profiles_if_needed(builder, network, config)
         log.info(
-            "[trt_onnx_builder] building serialized network (fp16=%s, workspace=%d MiB, opt_level=%d)...",
-            fp16, try_ws_mb, opt_lvl,
+            "[trt_onnx_builder] building serialized network "
+            "(fp16=%s, tf32=%s, workspace=%d MiB, opt_level=%d, policy=%s)...",
+            fp16, use_tf32, try_ws_mb, opt_lvl, policy_ver,
         )
         return builder.build_serialized_network(network, config)
 
@@ -510,7 +573,7 @@ def build_engine_from_onnx(
     if serialized is None:
         raise RuntimeError(
             f"TensorRT build_serialized_network returned None for {onnx_file} "
-            f"(trt={trt_version}, fp16={fp16}, workspace_mb={used_ws_mb})"
+            f"(trt={trt_version}, fp16={fp16}, tf32={use_tf32}, workspace_mb={used_ws_mb})"
         )
 
     engine_bytes, engine_sha = _atomic_write_bytes_and_sha256(engine_file, serialized)
@@ -524,10 +587,11 @@ def build_engine_from_onnx(
         "engine_sha256": engine_sha,
         "engine_bytes": engine_bytes,
         "fp16": bool(fp16),
+        "tf32": bool(use_tf32),
         "workspace_mb": used_ws_mb,
         "requested_workspace_mb": ws_mb,
         "opt_level": opt_lvl,
-        "fp32_policy_version": FP32_POLICY_VERSION,
+        "fp32_policy_version": policy_ver,
         "policy_digest": policy_digest,
         "total_layers": precision_stats["total_layers"],
         "fp32_protected_layers": precision_stats["fp32_protected_layers"],
@@ -544,15 +608,18 @@ def build_engine_from_onnx(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build a serialized TensorRT engine from ONNX with FP32 safety constraints."
+        description="Build a serialized TensorRT engine from ONNX with explicit precision policy."
     )
     parser.add_argument("--onnx", required=True, help="Path to input ONNX file")
     parser.add_argument("--engine", required=True, help="Path to output TensorRT engine file")
     parser.add_argument("--onnx-sha256", default=None, help="Expected input ONNX SHA-256")
     parser.add_argument("--fp16", dest="fp16", action="store_true", default=True)
     parser.add_argument("--no-fp16", dest="fp16", action="store_false")
+    parser.add_argument("--tf32", dest="tf32", action="store_true", default=None)
+    parser.add_argument("--no-tf32", dest="tf32", action="store_false")
     parser.add_argument("--workspace-mb", type=int, default=None)
     parser.add_argument("--opt-level", type=int, default=None)
+    parser.add_argument("--fp32-policy", default=None)
     return parser.parse_args(argv)
 
 
@@ -569,8 +636,10 @@ def main(argv: list[str] | None = None) -> int:
             args.engine,
             onnx_sha256=args.onnx_sha256,
             fp16=args.fp16,
+            tf32=args.tf32,
             workspace_mb=args.workspace_mb,
             opt_level=args.opt_level,
+            fp32_policy_version=args.fp32_policy,
         )
     except OSError as exc:
         if exc.errno == errno.ENOSPC:

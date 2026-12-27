@@ -527,7 +527,7 @@ TOOLS = [
         "configSchema": {
             "type": "object",
             "properties": {
-                "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.23, "scope": "instance"},
+                "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.422, "scope": "instance"},
                 "fps":        {"type": "integer", "description": "Max inference frames per second", "default": 5, "scope": "instance"},
                 # Both govern the *streamed* payload only. The one-shot photo
                 # actions always answer in full: that reply is asked for once
@@ -784,7 +784,7 @@ class VideoObjectPerceptionPlugin:
         # Kept whole for the image-source helpers, which read image_roots and
         # max_image_bytes straight from it (see plugins/image_input.py).
         self._plugin_cfg = dict(plugin_cfg or {})
-        self._confidence = float(plugin_cfg.get("confidence", 0.23))
+        self._confidence = float(plugin_cfg.get("confidence", 0.422))
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
@@ -1044,7 +1044,7 @@ class VideoObjectPerceptionPlugin:
                             "was readable — detections will be labelled by index")
             log.info(
                 "[vop] engine loaded: model=%s input=%s onnx_sha256=%s "
-                "policy=%s engine_path=%s engine_sha256=%s confidence=%.2f vocab_len=%d",
+                "policy=%s engine_path=%s engine_sha256=%s confidence=%.3f vocab_len=%d",
                 self._model_name,
                 self._model.input_size,
                 provenance.get("onnx_sha256", "prebuilt"),
@@ -1787,11 +1787,14 @@ class VideoObjectPerceptionPlugin:
             str(engine_path),
             "--onnx-sha256",
             str(onnx_sha256),
-            "--fp16",
+            "--fp16" if policy["fp16"] else "--no-fp16",
+            "--tf32" if policy["tf32"] else "--no-tf32",
             "--workspace-mb",
             str(policy["workspace_mb"]),
             "--opt-level",
             str(policy["opt_level"]),
+            "--fp32-policy",
+            str(policy["fp32_policy_version"]),
         ]
         log.info("[vop] spawning isolated TRT builder subprocess: %s", " ".join(cmd))
         proc = subprocess.run(
@@ -1856,7 +1859,7 @@ class VideoObjectPerceptionPlugin:
 
         Every container independently deserializes its own TensorRT engine and
         CUDA context via ``session_cls`` (no cross-container inference proxy or
-        shared CUDA context). For ONNX-backed bundles (e.g. JP6.1 e864),
+        shared CUDA context). For ONNX-backed bundles (e.g. JP6.1 461c),
         acquires a shared lock across leader build / follower cache reuse AND
         direct deserialization from the verified cache path (zero local
         overlayfs copy), then releases ephemeral ``/dev/shm`` cache files once
@@ -2042,6 +2045,7 @@ class VideoObjectPerceptionPlugin:
             onnx_sha256,
             trt_ver,
             fp16=policy["fp16"],
+            tf32=policy["tf32"],
             opt_level=policy["opt_level"],
             workspace_mb=policy["workspace_mb"],
             fp32_policy_version=policy["fp32_policy_version"],
@@ -2052,7 +2056,7 @@ class VideoObjectPerceptionPlugin:
         onnx_use_lock_path = os.path.join(model_dir, f".{onnx_name}.use.lock")
 
         progress_cb, _ = fetch_status(
-            lambda text: setattr(self, "_model_load_status", text), "vop-e864"
+            lambda text: setattr(self, "_model_load_status", text), "vop-461c"
         )
 
         def _try_unlink_unused_onnx(onnx_path: str) -> None:

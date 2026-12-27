@@ -1,6 +1,6 @@
 """
 tests/test_trt_onnx_builder.py — Unit tests for utils/trt_onnx_builder.py and
-e864 JP6.1 VOP bundle registration (host-side, no GPU / TensorRT required).
+461c JP6.1 VOP bundle registration (host-side, no GPU / TensorRT required).
 """
 
 from __future__ import annotations
@@ -110,7 +110,7 @@ class _FakeNetwork:
     def __init__(self, layers, inputs=None, outputs=None):
         self._layers = list(layers)
         self._inputs = list(inputs or [_FakeTensor("images", _FakeDataType.FLOAT, (1, 3, 768, 768))])
-        self._outputs = list(outputs or [_FakeTensor("output0", _FakeDataType.FLOAT, (1, 300, 6))])
+        self._outputs = list(outputs or [_FakeTensor("output0", _FakeDataType.FLOAT, (1, 150, 6))])
 
     @property
     def num_layers(self):
@@ -143,6 +143,7 @@ def _fake_trt_module():
         ElementWiseOperation=_FakeElemOp,
         BuilderFlag=types.SimpleNamespace(
             FP16="FP16",
+            TF32="TF32",
             PREFER_PRECISION_CONSTRAINTS="PREFER_PRECISION_CONSTRAINTS",
         ),
         MemoryPoolType=types.SimpleNamespace(WORKSPACE="WORKSPACE"),
@@ -238,15 +239,139 @@ def test_elementwise_and_unary_name_fallback_when_op_attribute_missing():
 
 # ── atomic build & cache validation tests ────────────────────────────────────
 
-def test_build_engine_from_onnx_atomic_write_and_workspace_fallback(tmp_path, monkeypatch):
+def test_build_engine_from_onnx_461c_default_native_fp16_policy(tmp_path, monkeypatch):
+    """Default 461c build must match work/jp6_build.py: FP16 on, TF32 cleared,
+    opt_level=0, workspace=96 MiB, 0 per-layer FP32 overrides, explicit FP32 I/O."""
+    monkeypatch.delenv("VOP_TRT_OPT_LEVEL", raising=False)
+    monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+    monkeypatch.delenv("VOP_TRT_TF32", raising=False)
+    monkeypatch.delenv("VOP_TRT_FP32_POLICY", raising=False)
+
     onnx_file = tmp_path / "detector.onnx"
-    onnx_bytes = b"dummy-onnx-content"
+    onnx_bytes = b"dummy-461c-onnx-content"
+    onnx_file.write_bytes(onnx_bytes)
+    onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
+    engine_file = tmp_path / "detector.engine"
+
+    recorded_ws = []
+    recorded_set_flags = []
+    recorded_cleared_flags = []
+    recorded_opt = []
+    plugins_inited = []
+    built_layers = []
+
+    class _FakeConfig:
+        def __init__(self):
+            self.builder_optimization_level = 3
+
+        def set_memory_pool_limit(self, pool, size):
+            recorded_ws.append(size)
+
+        def set_flag(self, flag):
+            recorded_set_flags.append(flag)
+
+        def clear_flag(self, flag):
+            recorded_cleared_flags.append(flag)
+
+    class _FakeParser:
+        def __init__(self, network, logger):
+            self.num_errors = 0
+
+        def parse_from_file(self, path):
+            assert path == str(onnx_file)
+            return True
+
+    class _FakeBuilder:
+        def __init__(self, logger):
+            pass
+
+        def create_network(self, flags):
+            f32 = _FakeTensor("x", _FakeDataType.FLOAT)
+            layer = _FakeLayer(
+                "/decoder/decoder/layers.0/norm1/Pow",
+                _FakeLayerType.ELEMENTWISE,
+                [f32, f32],
+                [f32],
+                op=_FakeElemOp.POW,
+            )
+            built_layers.append(layer)
+            return _FakeNetwork([layer])
+
+        def create_builder_config(self):
+            return _FakeConfig()
+
+        def build_serialized_network(self, network, config):
+            recorded_opt.append(config.builder_optimization_level)
+            return bytearray(b"TRT10-461C-ENGINE-BYTES")
+
+    fake_trt = _fake_trt_module()
+    fake_trt.Logger = lambda level: None
+    fake_trt.Logger.WARNING = 1
+    fake_trt.Logger.INFO = 2
+    fake_trt.init_libnvinfer_plugins = lambda logger, ns: plugins_inited.append(ns)
+    fake_trt.Builder = _FakeBuilder
+    fake_trt.OnnxParser = _FakeParser
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    meta = tb.build_engine_from_onnx(onnx_file, engine_file, onnx_sha256=onnx_sha, fp16=True)
+
+    assert plugins_inited == [""]
+    assert recorded_ws == [96 << 20]
+    assert recorded_opt == [0]
+    assert recorded_set_flags == ["FP16"]
+    assert recorded_cleared_flags == ["TF32"]
+    assert "PREFER_PRECISION_CONSTRAINTS" not in recorded_set_flags
+    assert built_layers[0].precision is None
+    assert built_layers[0].output_types == {}
+    assert meta["requested_workspace_mb"] == 96
+    assert meta["workspace_mb"] == 96
+    assert meta["opt_level"] == 0
+    assert meta["fp16"] is True
+    assert meta["tf32"] is False
+    assert meta["fp32_policy_version"] == "461c-fp16-native-v1"
+    assert meta["fp32_protected_layers"] == 0
+    expected_digest = tb.compute_build_policy_digest(
+        onnx_sha,
+        "10.4.0.26",
+        fp16=True,
+        tf32=False,
+        opt_level=0,
+        workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
+    )
+    assert meta["policy_digest"] == expected_digest
+    assert meta["onnx_sha256"] == onnx_sha
+    assert meta["trt_version"] == "10.4.0.26"
+    assert engine_file.read_bytes() == b"TRT10-461C-ENGINE-BYTES"
+
+    # Cache validation passes on exact match (including policy digest), fails on mismatch or corruption
+    assert tb.validate_engine_cache(
+        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest=expected_digest
+    ) is not None
+    assert tb.validate_engine_cache(
+        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest="deadbeefcafe"
+    ) is None
+    assert tb.validate_engine_cache(engine_file, "wrong-sha", "10.4.0.26") is None
+    assert tb.validate_engine_cache(engine_file, onnx_sha, "8.5.2.2") is None
+
+    engine_file.write_bytes(b"TRT10-461C-ENGINE-CORRP")  # same size, bad sha
+    assert tb.validate_engine_cache(
+        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest=expected_digest, verify_sha256=True
+    ) is None
+
+
+def test_build_engine_from_onnx_workspace_fallback_and_legacy_fp32_policy(tmp_path, monkeypatch):
+    """Explicit larger workspace falls back cleanly to 96 MiB floor; explicit
+    legacy e864-fp32-v1 policy retains per-layer FP32 constraints."""
+    onnx_file = tmp_path / "detector.onnx"
+    onnx_bytes = b"dummy-legacy-onnx-content"
     onnx_file.write_bytes(onnx_bytes)
     onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
     engine_file = tmp_path / "detector.engine"
 
     recorded_ws = []
     recorded_flags = []
+    recorded_cleared = []
     recorded_opt = []
 
     class _FakeConfig:
@@ -259,12 +384,14 @@ def test_build_engine_from_onnx_atomic_write_and_workspace_fallback(tmp_path, mo
         def set_flag(self, flag):
             recorded_flags.append(flag)
 
+        def clear_flag(self, flag):
+            recorded_cleared.append(flag)
+
     class _FakeParser:
         def __init__(self, network, logger):
             self.num_errors = 0
 
         def parse_from_file(self, path):
-            assert path == str(onnx_file)
             return True
 
     class _FakeBuilder:
@@ -283,10 +410,9 @@ def test_build_engine_from_onnx_atomic_write_and_workspace_fallback(tmp_path, mo
 
         def build_serialized_network(self, network, config):
             recorded_opt.append(config.builder_optimization_level)
-            # Fail first attempt at 512 MiB to verify fallback to 256 MiB works.
             if len(recorded_ws) == 1:
                 return None
-            return bytearray(b"TRT10-SERIALIZED-ENGINE-BYTES")
+            return bytearray(b"TRT10-FALLBACK-ENGINE-BYTES")
 
     fake_trt = _fake_trt_module()
     fake_trt.Logger = lambda level: None
@@ -296,86 +422,88 @@ def test_build_engine_from_onnx_atomic_write_and_workspace_fallback(tmp_path, mo
     fake_trt.OnnxParser = _FakeParser
     monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
 
-    meta = tb.build_engine_from_onnx(onnx_file, engine_file, onnx_sha256=onnx_sha, fp16=True)
+    meta = tb.build_engine_from_onnx(
+        onnx_file,
+        engine_file,
+        onnx_sha256=onnx_sha,
+        fp16=True,
+        tf32=False,
+        workspace_mb=256,
+        opt_level=1,
+        fp32_policy_version="e864-fp32-v1",
+    )
 
-    assert recorded_ws == [384 << 20, 256 << 20]
+    assert recorded_ws == [256 << 20, 96 << 20]
     assert recorded_opt == [1, 1]
     assert "FP16" in recorded_flags
     assert "PREFER_PRECISION_CONSTRAINTS" in recorded_flags
-    assert meta["requested_workspace_mb"] == 384
-    assert meta["workspace_mb"] == 256
-    assert meta["opt_level"] == 1
-    assert meta["fp32_policy_version"] == tb.FP32_POLICY_VERSION
-    expected_digest = tb.compute_build_policy_digest(
-        onnx_sha,
-        "10.4.0.26",
-        fp16=True,
-        opt_level=1,
-        workspace_mb=384,
-        fp32_policy_version=tb.FP32_POLICY_VERSION,
-    )
-    assert meta["policy_digest"] == expected_digest
+    assert "TF32" in recorded_cleared
+    assert meta["requested_workspace_mb"] == 256
+    assert meta["workspace_mb"] == 96
+    assert meta["fp32_policy_version"] == "e864-fp32-v1"
     assert meta["fp32_protected_layers"] == 1
-    assert meta["onnx_sha256"] == onnx_sha
-    assert meta["trt_version"] == "10.4.0.26"
-    assert engine_file.read_bytes() == b"TRT10-SERIALIZED-ENGINE-BYTES"
-
-    # Cache validation passes on exact match (including policy digest), fails on mismatch or corruption
-    assert tb.validate_engine_cache(
-        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest=expected_digest
-    ) is not None
-    assert tb.validate_engine_cache(
-        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest="deadbeefcafe"
-    ) is None
-    assert tb.validate_engine_cache(engine_file, "wrong-sha", "10.4.0.26") is None
-    assert tb.validate_engine_cache(engine_file, onnx_sha, "8.5.2.2") is None
-
-    engine_file.write_bytes(b"TRT10-SERIALIZED-ENGINE-CORRP")  # same size, bad sha
-    assert tb.validate_engine_cache(
-        engine_file, onnx_sha, "10.4.0.26", expected_policy_digest=expected_digest, verify_sha256=True
-    ) is None
 
 
 def test_policy_digest_changes_for_every_build_policy_knob(monkeypatch):
     monkeypatch.delenv("VOP_TRT_OPT_LEVEL", raising=False)
     monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+    monkeypatch.delenv("VOP_TRT_TF32", raising=False)
+    monkeypatch.delenv("VOP_TRT_FP32_POLICY", raising=False)
 
-    assert tb.DEFAULT_OPT_LEVEL == 1
-    assert tb.DEFAULT_WORKSPACE_MB == 384
+    assert tb.DEFAULT_OPT_LEVEL == 0
+    assert tb.DEFAULT_WORKSPACE_MB == 96
+    assert tb.FALLBACK_WORKSPACE_MB == 96
+    assert tb.DEFAULT_TF32 is False
+    assert tb.FP32_POLICY_VERSION == "461c-fp16-native-v1"
 
     base = tb.compute_build_policy_digest(
-        "a" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+        "a" * 64, "10.4.0.26", fp16=True, tf32=False, opt_level=0, workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
     )
     assert len(base) == 12
     assert base != tb.compute_build_policy_digest(
-        "b" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+        "b" * 64, "10.4.0.26", fp16=True, tf32=False, opt_level=0, workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
     )
     assert base != tb.compute_build_policy_digest(
-        "a" * 64, "10.5.0.0", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+        "a" * 64, "10.5.0.0", fp16=True, tf32=False, opt_level=0, workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
     )
     assert base != tb.compute_build_policy_digest(
-        "a" * 64, "10.4.0.26", fp16=False, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+        "a" * 64, "10.4.0.26", fp16=False, tf32=False, opt_level=0, workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
     )
     assert base != tb.compute_build_policy_digest(
-        "a" * 64, "10.4.0.26", fp16=True, opt_level=2, workspace_mb=384, fp32_policy_version="e864-fp32-v1"
+        "a" * 64, "10.4.0.26", fp16=True, tf32=True, opt_level=0, workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
     )
     assert base != tb.compute_build_policy_digest(
-        "a" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=512, fp32_policy_version="e864-fp32-v1"
+        "a" * 64, "10.4.0.26", fp16=True, tf32=False, opt_level=1, workspace_mb=96,
+        fp32_policy_version="461c-fp16-native-v1",
     )
     assert base != tb.compute_build_policy_digest(
-        "a" * 64, "10.4.0.26", fp16=True, opt_level=1, workspace_mb=384, fp32_policy_version="e864-fp32-v2"
+        "a" * 64, "10.4.0.26", fp16=True, tf32=False, opt_level=0, workspace_mb=384,
+        fp32_policy_version="461c-fp16-native-v1",
+    )
+    assert base != tb.compute_build_policy_digest(
+        "a" * 64, "10.4.0.26", fp16=True, tf32=False, opt_level=0, workspace_mb=96,
+        fp32_policy_version="e864-fp32-v1",
     )
 
 
 # ── bundle & private LAN direct-connect tests ────────────────────────────────
 
-def test_vop_jp61_bundle_points_to_e864_onnx_and_bypasses_proxy_for_lan():
+def test_vop_jp61_bundle_points_to_461c_onnx_strictly_with_no_fallback():
     jp61 = md.VOP_MODEL_BUNDLES["jp61"]
+    # Single immutable LAN URL string (no multi-source fallback to ModelScope/HF/old models)
+    assert isinstance(jp61["base_url"], str)
     assert "172.28.4.81:34567" in jp61["base_url"]
-    assert "vop-e864-20261224-63a62b99" in jp61["base_url"]
-    assert jp61["files"]["detector.onnx"]["size"] == 112263791
+    assert "vop-461c-20261227-7e3b6c70" in jp61["base_url"]
+    assert "e864" not in jp61["base_url"] and "f682" not in jp61["base_url"]
+    assert set(jp61["files"].keys()) == {"detector.onnx", "vocab.json"}
+    assert jp61["files"]["detector.onnx"]["size"] == 63944887
     assert jp61["files"]["detector.onnx"]["sha256"] == (
-        "63a62b99db888a3a4a3f3f86402f23f3964059a234c82d25b51c9dfaa24a6f0a"
+        "7e3b6c70b816ee803281be7431476d84ec50cb33af43d503a2893e0d9ad9fa9a"
     )
     assert jp61["files"]["vocab.json"]["size"] == 3446
     assert jp61["files"]["vocab.json"]["sha256"] == (

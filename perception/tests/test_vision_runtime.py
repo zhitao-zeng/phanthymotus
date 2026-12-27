@@ -235,6 +235,27 @@ def test_decode_returns_empty_when_nothing_passes():
     assert boxes.shape == (0, 4) and scores.size == 0 and classes.size == 0
 
 
+def test_decode_461c_150_row_layout_768_no_outer_nms():
+    """461c emits (1, 150, 6) in 768x768 padded coords with internal NMS only:
+    decode_detections must accept 150 rows, enforce conf=0.422, inverse-map
+    boxes cleanly, and apply zero outer NMS."""
+    meta = LetterboxMeta(scale=0.6, pad_x=0, pad_y=168, orig_w=1280, orig_h=720)
+    output = np.zeros((1, 150, 6), dtype=np.float32)
+    # Two identical overlapping same-class boxes above 0.422 -> both kept (zero outer NMS)
+    output[0, 0] = [60.0, 228.0, 180.0, 348.0, 0.91, 5.0]
+    output[0, 1] = [60.0, 228.0, 180.0, 348.0, 0.422, 5.0]
+    # Just below threshold -> dropped
+    output[0, 2] = [300.0, 228.0, 420.0, 348.0, 0.4219, 12.0]
+
+    boxes, scores, classes = decode_detections([output], meta, conf=0.422)
+    assert boxes.shape == (2, 4)
+    assert scores.tolist() == pytest.approx([0.91, 0.422], abs=1e-5)
+    assert classes.tolist() == [5, 5]
+    # (60 - 0) / 0.6 = 100, (228 - 168) / 0.6 = 100, (180) / 0.6 = 300, (348 - 168) / 0.6 = 300
+    assert boxes[0].tolist() == pytest.approx([100.0, 100.0, 300.0, 300.0], abs=1e-4)
+    assert boxes[1].tolist() == pytest.approx([100.0, 100.0, 300.0, 300.0], abs=1e-4)
+
+
 def test_the_real_seg_layout_decodes():
     """yoloe-26s-seg emits (1, 300, 38): 4 box + score + class + 32 mask coeffs.
 

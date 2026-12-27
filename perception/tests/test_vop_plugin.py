@@ -673,33 +673,33 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     assert "latency_ms" in published
 
 
-# ── e864 threshold & serial ONNX->TRT cache tests ────────────────────────────
+# ── 461c threshold & serial ONNX->TRT cache tests ────────────────────────────
 
-def test_default_confidence_is_023_everywhere():
-    """Config YAML, tool configSchema, and plugin fallback must all default to 0.23."""
+def test_default_confidence_is_0422_everywhere():
+    """Config YAML, tool configSchema, and plugin fallback must all default to 0.422."""
     import pathlib
     import yaml
 
     schema_default = vop_plugin.TOOLS[0]["configSchema"]["properties"]["confidence"]["default"]
-    assert schema_default == pytest.approx(0.23)
+    assert schema_default == pytest.approx(0.422)
 
     plugin, _ = _plugin(cfg={})
-    assert plugin._confidence == pytest.approx(0.23)
+    assert plugin._confidence == pytest.approx(0.422)
 
     cfg_path = pathlib.Path(__file__).resolve().parents[1] / "config.yaml"
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.23)
+    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.422)
 
 
 def test_confidence_threshold_applies_before_rounding(tmp_path):
-    """Score 0.229 must be dropped at conf=0.23 even though round(0.229, 2) == 0.23."""
+    """Score 0.421 must be dropped at conf=0.422; 0.422 and 0.423 are kept."""
     rows = [
-        [10.0, 10.0, 40.0, 40.0, 0.229, 0],
-        [50.0, 10.0, 80.0, 40.0, 0.230, 1],
-        [90.0, 10.0, 120.0, 40.0, 0.231, 2],
+        [10.0, 10.0, 40.0, 40.0, 0.421, 0],
+        [50.0, 10.0, 80.0, 40.0, 0.422, 1],
+        [90.0, 10.0, 120.0, 40.0, 0.423, 2],
     ]
     plugin, executor = _photo_plugin(tmp_path, rows=rows)
-    assert plugin._confidence == pytest.approx(0.23)
+    assert plugin._confidence == pytest.approx(0.422)
 
     # One-shot path
     res = plugin.dispatch("vop", {
@@ -708,7 +708,7 @@ def test_confidence_threshold_applies_before_rounding(tmp_path):
     assert res["ok"] is True
     assert res["count"] == 2
     assert [o["name"] for o in res["objects"]] == ["door", "forklift"]
-    assert [o["confidence"] for o in res["objects"]] == [0.23, 0.23]
+    assert [o["confidence"] for o in res["objects"]] == [0.42, 0.42]
 
     # Stream path
     node = _node_with(plugin, executor)
@@ -718,6 +718,53 @@ def test_confidence_threshold_applies_before_rounding(tmp_path):
     payload = json.loads(pub.messages[0])
     assert payload["count"] == 2
     assert [o["name"] for o in payload["objects"]] == ["door", "forklift"]
+
+
+def test_output0_150_rows_no_outer_nms_and_461c_builder_cli(tmp_path, monkeypatch):
+    """Verify [1, 150, 6] output decoding applies zero outer NMS (overlapping
+    same-class boxes above 0.422 are both preserved) and _run_trt_onnx_builder
+    forwards 461c's exact TRT 10.4.0 flags (--fp16 --no-tf32 --workspace-mb 96
+    --opt-level 0 --fp32-policy 461c-fp16-native-v1)."""
+    import subprocess
+    import types
+
+    rows_150 = np.zeros((150, 6), dtype=np.float32)
+    # Two heavily overlapping same-class boxes above 0.422 + one below 0.422
+    rows_150[0] = [20.0, 20.0, 80.0, 80.0, 0.88, 0]
+    rows_150[1] = [22.0, 22.0, 82.0, 82.0, 0.65, 0]
+    rows_150[2] = [100.0, 20.0, 150.0, 80.0, 0.421, 1]
+    plugin, _ = _photo_plugin(tmp_path, rows=rows_150)
+
+    res = plugin.dispatch("vop", {
+        "action": "recognize_by_photo", "image_path": _write_frame(tmp_path)
+    })
+    assert res["ok"] is True
+    assert res["confidence_threshold"] == pytest.approx(0.422)
+    assert res["count"] == 2
+    assert [o["name"] for o in res["objects"]] == ["person", "person"]
+
+    # Subprocess CLI forwarding check
+    monkeypatch.delenv("VOP_TRT_OPT_LEVEL", raising=False)
+    monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+    monkeypatch.delenv("VOP_TRT_TF32", raising=False)
+    monkeypatch.delenv("VOP_TRT_FP32_POLICY", raising=False)
+
+    captured = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="{}\n")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder(
+        "/tmp/detector.onnx", "/tmp/detector.engine", "7e3b6c70" * 8
+    )
+    cmd = captured["cmd"]
+    assert "--fp16" in cmd
+    assert "--no-tf32" in cmd
+    assert cmd[cmd.index("--workspace-mb") + 1] == "96"
+    assert cmd[cmd.index("--opt-level") + 1] == "0"
+    assert cmd[cmd.index("--fp32-policy") + 1] == "461c-fp16-native-v1"
 
 
 def test_serial_shared_cache_leader_builds_once_and_followers_reuse(tmp_path, monkeypatch):
@@ -1130,14 +1177,15 @@ def test_isolated_container_without_writable_shm_falls_back_to_local_model_dir(t
 
 
 def test_policy_change_invalidates_cache_and_uses_distinct_policy_key(tmp_path, monkeypatch):
-    """Changing VOP_TRT_OPT_LEVEL or VOP_TRT_WORKSPACE_MB must produce a new
-    policy-keyed engine filename and rebuild instead of reusing an old engine."""
+    """Changing VOP_TRT_OPT_LEVEL, VOP_TRT_WORKSPACE_MB, or VOP_TRT_TF32 must
+    produce a new policy-keyed engine filename and rebuild instead of reusing an old engine."""
     cache_dir = tmp_path / "policy_cache"
     state, fake_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
     monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "m_pol"))
 
-    monkeypatch.setenv("VOP_TRT_OPT_LEVEL", "1")
-    monkeypatch.setenv("VOP_TRT_WORKSPACE_MB", "384")
+    monkeypatch.setenv("VOP_TRT_OPT_LEVEL", "0")
+    monkeypatch.setenv("VOP_TRT_WORKSPACE_MB", "96")
+    monkeypatch.setenv("VOP_TRT_TF32", "0")
     p1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
     _, _, prov1 = p1._load_engine_session(fake_session_cls)
     assert state["builds"] == 1
@@ -1150,13 +1198,22 @@ def test_policy_change_invalidates_cache_and_uses_distinct_policy_key(tmp_path, 
     assert prov2["engine_path"] == prov1["engine_path"]
 
     # Changed opt_level -> distinct policy digest & engine filename, clean rebuild
-    monkeypatch.setenv("VOP_TRT_OPT_LEVEL", "2")
+    monkeypatch.setenv("VOP_TRT_OPT_LEVEL", "1")
     p3 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
     _, _, prov3 = p3._load_engine_session(fake_session_cls)
     assert state["builds"] == 2
     assert prov3["policy_digest"] != prov1["policy_digest"]
     assert prov3["engine_path"] != prov1["engine_path"]
     assert prov3["policy_digest"] in prov3["engine_path"]
+
+    # Changed TF32 flag -> distinct policy digest & engine filename, clean rebuild
+    monkeypatch.setenv("VOP_TRT_TF32", "1")
+    p4 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    _, _, prov4 = p4._load_engine_session(fake_session_cls)
+    assert state["builds"] == 3
+    assert prov4["policy_digest"] not in (prov1["policy_digest"], prov3["policy_digest"])
+    assert prov4["engine_path"] != prov3["engine_path"]
+    assert prov4["policy_digest"] in prov4["engine_path"]
 
 
 def test_prebuilt_engine_path_serializes_deserialization_without_requiring_shm(tmp_path, monkeypatch):
