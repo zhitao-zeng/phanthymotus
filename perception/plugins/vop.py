@@ -527,7 +527,7 @@ TOOLS = [
         "configSchema": {
             "type": "object",
             "properties": {
-                "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.422, "scope": "instance"},
+                "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.43, "scope": "instance"},
                 "fps":        {"type": "integer", "description": "Max inference frames per second", "default": 5, "scope": "instance"},
                 # Both govern the *streamed* payload only. The one-shot photo
                 # actions always answer in full: that reply is asked for once
@@ -784,7 +784,7 @@ class VideoObjectPerceptionPlugin:
         # Kept whole for the image-source helpers, which read image_roots and
         # max_image_bytes straight from it (see plugins/image_input.py).
         self._plugin_cfg = dict(plugin_cfg or {})
-        self._confidence = float(plugin_cfg.get("confidence", 0.422))
+        self._confidence = float(plugin_cfg.get("confidence", 0.43))
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
@@ -1042,15 +1042,24 @@ class VideoObjectPerceptionPlugin:
             if not self._vocabulary:
                 log.warning("[vop] engine carries no class names and no vocab.json "
                             "was readable — detections will be labelled by index")
+            plan_bytes = getattr(self._model, "plan_bytes", None)
+            if plan_bytes is None:
+                plan_bytes = provenance.get("plan_bytes")
+            device_memory_size = getattr(self._model, "device_memory_size", None)
             log.info(
                 "[vop] engine loaded: model=%s input=%s onnx_sha256=%s "
-                "policy=%s engine_path=%s engine_sha256=%s confidence=%.3f vocab_len=%d",
+                "policy=%s engine_path=%s engine_sha256=%s plan_bytes=%s "
+                "device_memory_size=%s trt_opt=%s trt_ws=%s confidence=%.3f vocab_len=%d",
                 self._model_name,
                 self._model.input_size,
                 provenance.get("onnx_sha256", "prebuilt"),
                 provenance.get("policy_digest", "prebuilt"),
                 provenance.get("engine_path", ""),
                 provenance.get("engine_sha256", "unknown"),
+                plan_bytes,
+                device_memory_size,
+                provenance.get("opt_level", "prebuilt"),
+                provenance.get("workspace_mb", "prebuilt"),
                 self._confidence,
                 len(self._vocabulary),
             )
@@ -2313,7 +2322,10 @@ class VideoObjectPerceptionPlugin:
                 "onnx_sha256": onnx_sha256,
                 "engine_path": target_engine,
                 "engine_sha256": meta["engine_sha256"],
+                "plan_bytes": meta.get("engine_bytes"),
                 "trt_version": trt_ver,
+                "opt_level": meta.get("opt_level", policy["opt_level"]),
+                "workspace_mb": meta.get("workspace_mb", policy["workspace_mb"]),
                 "policy_digest": policy_digest,
                 "shm_cleaned": shm_cleaned,
             }

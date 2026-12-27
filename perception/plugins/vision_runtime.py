@@ -507,6 +507,14 @@ class VisionEngineSession:
         return list(self._engine.output_names)
 
     @property
+    def device_memory_size(self) -> Optional[int]:
+        return getattr(getattr(self, "_engine", None), "device_memory_size", None)
+
+    @property
+    def plan_bytes(self) -> Optional[int]:
+        return getattr(getattr(self, "_engine", None), "plan_bytes", None)
+
+    @property
     def metadata(self) -> dict:
         """The JSON header ultralytics' exporter prefixes to the engine."""
         return dict(getattr(self._engine, "metadata", None) or {})

@@ -380,11 +380,70 @@ def test_engine_static_shape(tmp_path, monkeypatch, fake_cuda):
     engine = trt_rt.TensorRTEngine(path)
     assert engine.is_static
     assert engine.input_shape == (1, 3, 64, 64)
+    assert engine.plan_bytes == 6
+    assert engine.device_memory_size is None
     with pytest.raises(trt_rt.TensorRTShapeError):
         engine.infer(np.zeros((1, 3, 32, 32), dtype=np.float32))
     outputs = engine.infer(np.zeros((1, 3, 64, 64), dtype=np.float32))
     assert len(outputs) == 2
     engine.close()
+
+
+def test_engine_logs_device_memory_size_and_plan_bytes_variants(
+    tmp_path, monkeypatch, fake_cuda, caplog
+):
+    """TensorRTEngine must prefer device_memory_size_v2, fall back to
+    device_memory_size, handle missing attributes without raising, and log
+    plan_bytes + device_memory_size."""
+    import logging
+
+    module = _install_fake_tensorrt(monkeypatch, version="10.4.0")
+    path = tmp_path / "mem.engine"
+    path.write_bytes(b"static")
+
+    # 1) TRT 10 style: device_memory_size_v2 preferred over device_memory_size
+    class _V2Engine(_FakeEngine):
+        device_memory_size_v2 = 133389312
+        device_memory_size = 999999
+
+    monkeypatch.setattr(
+        module.Runtime, "deserialize_cuda_engine", lambda self, data: _V2Engine(static=True)
+    )
+    with caplog.at_level(logging.INFO, logger=trt_rt.log.name):
+        e_v2 = trt_rt.TensorRTEngine(path)
+    assert e_v2.plan_bytes == 6
+    assert e_v2.device_memory_size == 133389312
+    assert any(
+        "plan_bytes=6" in r.message and "device_memory_size=133389312" in r.message
+        for r in caplog.records
+    )
+    e_v2.close()
+
+    # 2) TRT 8 style: device_memory_size fallback
+    caplog.clear()
+
+    class _V1Engine(_FakeEngine):
+        device_memory_size = 64000000
+
+    monkeypatch.setattr(
+        module.Runtime, "deserialize_cuda_engine", lambda self, data: _V1Engine(static=True)
+    )
+    with caplog.at_level(logging.INFO, logger=trt_rt.log.name):
+        e_v1 = trt_rt.TensorRTEngine(path)
+    assert e_v1.device_memory_size == 64000000
+    assert any("device_memory_size=64000000" in r.message for r in caplog.records)
+    e_v1.close()
+
+    # 3) Mock engine without either attribute: None, no exception
+    caplog.clear()
+    monkeypatch.setattr(
+        module.Runtime, "deserialize_cuda_engine", lambda self, data: _FakeEngine(static=True)
+    )
+    with caplog.at_level(logging.INFO, logger=trt_rt.log.name):
+        e_none = trt_rt.TensorRTEngine(path)
+    assert e_none.device_memory_size is None
+    assert any("device_memory_size=None" in r.message for r in caplog.records)
+    e_none.close()
 
 
 def test_engine_rejects_multi_input(tmp_path, monkeypatch, fake_cuda):

@@ -239,9 +239,11 @@ def test_elementwise_and_unary_name_fallback_when_op_attribute_missing():
 
 # ── atomic build & cache validation tests ────────────────────────────────────
 
-def test_build_engine_from_onnx_461c_default_native_fp16_policy(tmp_path, monkeypatch):
-    """Default 461c build must match work/jp6_build.py: FP16 on, TF32 cleared,
-    opt_level=0, workspace=96 MiB, 0 per-layer FP32 overrides, explicit FP32 I/O."""
+def test_build_engine_from_onnx_461c_default_native_fp16_policy(tmp_path, monkeypatch, caplog):
+    """Default 461c-lighter build must use FP16 on, TF32 cleared, opt_level=1,
+    workspace=384 MiB (with 96 MiB fallback/floor), 0 per-layer FP32 overrides,
+    and explicit FP32 I/O."""
+    import logging
     monkeypatch.delenv("VOP_TRT_OPT_LEVEL", raising=False)
     monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
     monkeypatch.delenv("VOP_TRT_TF32", raising=False)
@@ -313,30 +315,35 @@ def test_build_engine_from_onnx_461c_default_native_fp16_policy(tmp_path, monkey
     fake_trt.OnnxParser = _FakeParser
     monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
 
-    meta = tb.build_engine_from_onnx(onnx_file, engine_file, onnx_sha256=onnx_sha, fp16=True)
+    with caplog.at_level(logging.INFO, logger=tb.log.name):
+        meta = tb.build_engine_from_onnx(onnx_file, engine_file, onnx_sha256=onnx_sha, fp16=True)
 
     assert plugins_inited == [""]
-    assert recorded_ws == [96 << 20]
-    assert recorded_opt == [0]
+    assert recorded_ws == [384 << 20]
+    assert recorded_opt == [1]
     assert recorded_set_flags == ["FP16"]
     assert recorded_cleared_flags == ["TF32"]
     assert "PREFER_PRECISION_CONSTRAINTS" not in recorded_set_flags
     assert built_layers[0].precision is None
     assert built_layers[0].output_types == {}
-    assert meta["requested_workspace_mb"] == 96
-    assert meta["workspace_mb"] == 96
-    assert meta["opt_level"] == 0
+    assert meta["requested_workspace_mb"] == 384
+    assert meta["workspace_mb"] == 384
+    assert meta["opt_level"] == 1
     assert meta["fp16"] is True
     assert meta["tf32"] is False
     assert meta["fp32_policy_version"] == "461c-fp16-native-v1"
     assert meta["fp32_protected_layers"] == 0
+    assert any(
+        "engine_bytes=23" in rec.message and "opt_level=1" in rec.message and "workspace_mb=384" in rec.message
+        for rec in caplog.records
+    )
     expected_digest = tb.compute_build_policy_digest(
         onnx_sha,
         "10.4.0.26",
         fp16=True,
         tf32=False,
-        opt_level=0,
-        workspace_mb=96,
+        opt_level=1,
+        workspace_mb=384,
         fp32_policy_version="461c-fp16-native-v1",
     )
     assert meta["policy_digest"] == expected_digest
@@ -450,9 +457,10 @@ def test_policy_digest_changes_for_every_build_policy_knob(monkeypatch):
     monkeypatch.delenv("VOP_TRT_TF32", raising=False)
     monkeypatch.delenv("VOP_TRT_FP32_POLICY", raising=False)
 
-    assert tb.DEFAULT_OPT_LEVEL == 0
-    assert tb.DEFAULT_WORKSPACE_MB == 96
+    assert tb.DEFAULT_OPT_LEVEL == 1
+    assert tb.DEFAULT_WORKSPACE_MB == 384
     assert tb.FALLBACK_WORKSPACE_MB == 96
+    assert tb.MIN_WORKSPACE_MB == 96
     assert tb.DEFAULT_TF32 is False
     assert tb.FP32_POLICY_VERSION == "461c-fp16-native-v1"
 
@@ -493,17 +501,17 @@ def test_policy_digest_changes_for_every_build_policy_knob(monkeypatch):
 
 # ── bundle & private LAN direct-connect tests ────────────────────────────────
 
-def test_vop_jp61_bundle_points_to_461c_onnx_strictly_with_no_fallback():
+def test_vop_jp61_bundle_points_to_461c_lighter_onnx_strictly_with_no_fallback():
     jp61 = md.VOP_MODEL_BUNDLES["jp61"]
     # Single immutable LAN URL string (no multi-source fallback to ModelScope/HF/old models)
     assert isinstance(jp61["base_url"], str)
     assert "172.28.4.81:34567" in jp61["base_url"]
-    assert "vop-461c-20261227-7e3b6c70" in jp61["base_url"]
+    assert "vop-461c-lighter-20261227-714fffc9" in jp61["base_url"]
     assert "e864" not in jp61["base_url"] and "f682" not in jp61["base_url"]
     assert set(jp61["files"].keys()) == {"detector.onnx", "vocab.json"}
-    assert jp61["files"]["detector.onnx"]["size"] == 63944887
+    assert jp61["files"]["detector.onnx"]["size"] == 62660638
     assert jp61["files"]["detector.onnx"]["sha256"] == (
-        "7e3b6c70b816ee803281be7431476d84ec50cb33af43d503a2893e0d9ad9fa9a"
+        "714fffc933accaab5f59d868f319e05a13e0d71675aea751616f5fd49c907eba"
     )
     assert jp61["files"]["vocab.json"]["size"] == 3446
     assert jp61["files"]["vocab.json"]["sha256"] == (
@@ -518,7 +526,7 @@ def test_vop_jp61_bundle_ignores_env_redirect_override(monkeypatch):
     """S2 regression: VOP_461C_MODEL_BASE_URL env var must NOT redirect vop/jp61."""
     import importlib
 
-    expected_url = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-20261227-7e3b6c70"
+    expected_url = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-lighter-20261227-714fffc9"
     monkeypatch.setenv("VOP_461C_MODEL_BASE_URL", "http://example.invalid/evil")
     reloaded = importlib.reload(md)
     try:

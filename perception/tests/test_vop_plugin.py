@@ -675,31 +675,31 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
 
 # ── 461c threshold & serial ONNX->TRT cache tests ────────────────────────────
 
-def test_default_confidence_is_0422_everywhere():
-    """Config YAML, tool configSchema, and plugin fallback must all default to 0.422."""
+def test_default_confidence_is_043_everywhere():
+    """Config YAML, tool configSchema, and plugin fallback must all default to 0.43."""
     import pathlib
     import yaml
 
     schema_default = vop_plugin.TOOLS[0]["configSchema"]["properties"]["confidence"]["default"]
-    assert schema_default == pytest.approx(0.422)
+    assert schema_default == pytest.approx(0.43)
 
     plugin, _ = _plugin(cfg={})
-    assert plugin._confidence == pytest.approx(0.422)
+    assert plugin._confidence == pytest.approx(0.43)
 
     cfg_path = pathlib.Path(__file__).resolve().parents[1] / "config.yaml"
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.422)
+    assert cfg["plugins"]["vop"]["confidence"] == pytest.approx(0.43)
 
 
 def test_confidence_threshold_applies_before_rounding(tmp_path):
-    """Score 0.421 must be dropped at conf=0.422; 0.422 and 0.423 are kept."""
+    """Score 0.429 must be dropped at conf=0.43; 0.43 and 0.431 are kept."""
     rows = [
-        [10.0, 10.0, 40.0, 40.0, 0.421, 0],
-        [50.0, 10.0, 80.0, 40.0, 0.422, 1],
-        [90.0, 10.0, 120.0, 40.0, 0.423, 2],
+        [10.0, 10.0, 40.0, 40.0, 0.429, 0],
+        [50.0, 10.0, 80.0, 40.0, 0.43, 1],
+        [90.0, 10.0, 120.0, 40.0, 0.431, 2],
     ]
     plugin, executor = _photo_plugin(tmp_path, rows=rows)
-    assert plugin._confidence == pytest.approx(0.422)
+    assert plugin._confidence == pytest.approx(0.43)
 
     # One-shot path
     res = plugin.dispatch("vop", {
@@ -708,7 +708,7 @@ def test_confidence_threshold_applies_before_rounding(tmp_path):
     assert res["ok"] is True
     assert res["count"] == 2
     assert [o["name"] for o in res["objects"]] == ["door", "forklift"]
-    assert [o["confidence"] for o in res["objects"]] == [0.42, 0.42]
+    assert [o["confidence"] for o in res["objects"]] == [0.43, 0.43]
 
     # Stream path
     node = _node_with(plugin, executor)
@@ -720,26 +720,26 @@ def test_confidence_threshold_applies_before_rounding(tmp_path):
     assert [o["name"] for o in payload["objects"]] == ["door", "forklift"]
 
 
-def test_output0_150_rows_no_outer_nms_and_461c_builder_cli(tmp_path, monkeypatch):
+def test_output0_150_rows_no_outer_nms_and_461c_lighter_builder_cli(tmp_path, monkeypatch):
     """Verify [1, 150, 6] output decoding applies zero outer NMS (overlapping
-    same-class boxes above 0.422 are both preserved) and _run_trt_onnx_builder
-    forwards 461c's exact TRT 10.4.0 flags (--fp16 --no-tf32 --workspace-mb 96
-    --opt-level 0 --fp32-policy 461c-fp16-native-v1)."""
+    same-class boxes above 0.43 are both preserved) and _run_trt_onnx_builder
+    forwards 461c-lighter's exact TRT 10.4.0 flags (--fp16 --no-tf32
+    --workspace-mb 384 --opt-level 1 --fp32-policy 461c-fp16-native-v1)."""
     import subprocess
     import types
 
     rows_150 = np.zeros((150, 6), dtype=np.float32)
-    # Two heavily overlapping same-class boxes above 0.422 + one below 0.422
+    # Two heavily overlapping same-class boxes above 0.43 + one below 0.43
     rows_150[0] = [20.0, 20.0, 80.0, 80.0, 0.88, 0]
     rows_150[1] = [22.0, 22.0, 82.0, 82.0, 0.65, 0]
-    rows_150[2] = [100.0, 20.0, 150.0, 80.0, 0.421, 1]
+    rows_150[2] = [100.0, 20.0, 150.0, 80.0, 0.429, 1]
     plugin, _ = _photo_plugin(tmp_path, rows=rows_150)
 
     res = plugin.dispatch("vop", {
         "action": "recognize_by_photo", "image_path": _write_frame(tmp_path)
     })
     assert res["ok"] is True
-    assert res["confidence_threshold"] == pytest.approx(0.422)
+    assert res["confidence_threshold"] == pytest.approx(0.43)
     assert res["count"] == 2
     assert [o["name"] for o in res["objects"]] == ["person", "person"]
 
@@ -757,14 +757,60 @@ def test_output0_150_rows_no_outer_nms_and_461c_builder_cli(tmp_path, monkeypatc
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
     vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder(
-        "/tmp/detector.onnx", "/tmp/detector.engine", "7e3b6c70" * 8
+        "/tmp/detector.onnx", "/tmp/detector.engine", "714fffc9" * 8
     )
     cmd = captured["cmd"]
     assert "--fp16" in cmd
     assert "--no-tf32" in cmd
-    assert cmd[cmd.index("--workspace-mb") + 1] == "96"
-    assert cmd[cmd.index("--opt-level") + 1] == "0"
+    assert cmd[cmd.index("--workspace-mb") + 1] == "384"
+    assert cmd[cmd.index("--opt-level") + 1] == "1"
     assert cmd[cmd.index("--fp32-policy") + 1] == "461c-fp16-native-v1"
+
+
+def test_vop_engine_ready_log_includes_device_memory_size_plan_bytes_and_trt_knobs(
+    tmp_path, monkeypatch, caplog
+):
+    """Engine-ready log must record device_memory_size, plan_bytes, trt_opt,
+    and trt_ws cleanly both when exposed on the session and when absent on mocks."""
+    import logging
+    import plugins.vision_runtime as vr
+
+    cache_dir = tmp_path / "obs_cache"
+    _state, base_session_cls, _ = _setup_fake_onnx_env(tmp_path, monkeypatch, cache_dir)
+    monkeypatch.setenv("VOP_MODEL_DIR", str(tmp_path / "obs_models"))
+    monkeypatch.delenv("VOP_TRT_OPT_LEVEL", raising=False)
+    monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+
+    # 1) Session exposing device_memory_size & plan_bytes
+    class _RichSession(base_session_cls):
+        device_memory_size = 133389312
+        plan_bytes = 72224044
+
+    monkeypatch.setattr(vr, "VisionEngineSession", _RichSession)
+    p1 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    with caplog.at_level(logging.INFO, logger=vop_plugin.log.name):
+        p1._ensure_model()
+
+    loaded_msgs = [r.message for r in caplog.records if "[vop] engine loaded:" in r.message]
+    assert loaded_msgs
+    assert "plan_bytes=72224044" in loaded_msgs[-1]
+    assert "device_memory_size=133389312" in loaded_msgs[-1]
+    assert "trt_opt=1" in loaded_msgs[-1]
+    assert "trt_ws=384" in loaded_msgs[-1]
+
+    # 2) Mock session without device_memory_size or plan_bytes -> logs cleanly without raising
+    caplog.clear()
+    monkeypatch.setattr(vr, "VisionEngineSession", base_session_cls)
+    p2 = vop_plugin.VideoObjectPerceptionPlugin({}, "testns", _FakeExecutor())
+    with caplog.at_level(logging.INFO, logger=vop_plugin.log.name):
+        p2._ensure_model()
+
+    loaded_msgs2 = [r.message for r in caplog.records if "[vop] engine loaded:" in r.message]
+    assert loaded_msgs2
+    assert "device_memory_size=None" in loaded_msgs2[-1]
+    assert "plan_bytes=" in loaded_msgs2[-1]
+    assert "trt_opt=1" in loaded_msgs2[-1]
+    assert "trt_ws=384" in loaded_msgs2[-1]
 
 
 def test_pad_clamped_zero_area_box_dropped_in_photo_and_stream_paths(tmp_path):

@@ -6,9 +6,10 @@ so 100% of TensorRT's ONNX parser, tactic timing, and builder host/device memory
 is returned to the OS immediately upon exit before inference sessions load.
 
 Key safety guarantees:
-- Bounded workspace memory pool (default 96 MiB, floor 96 MiB matching the
-  verified TensorRT 10.4.0 build contract for 461c) and builder optimization
-  level 0 with FP16 enabled, TF32 explicitly cleared, and explicit FP32 I/O.
+- Bounded workspace memory pool (default 384 MiB, fallback/floor 96 MiB
+  matching the verified TensorRT 10.4.0 build contract for 461c-lighter) and
+  builder optimization level 1 with FP16 enabled, TF32 explicitly cleared, and
+  explicit FP32 I/O.
 - Deterministic policy digest covering (onnx_sha256, trt_version, fp16, tf32,
   opt_level, workspace_mb, fp32_policy_version) so policy changes never
   silently reuse an incompatible cached engine.
@@ -37,9 +38,9 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 MIN_WORKSPACE_MB = 96
-DEFAULT_WORKSPACE_MB = 96
+DEFAULT_WORKSPACE_MB = 384
 FALLBACK_WORKSPACE_MB = 96
-DEFAULT_OPT_LEVEL = 0
+DEFAULT_OPT_LEVEL = 1
 DEFAULT_TF32 = False
 LEGACY_FP32_POLICY_VERSION = "e864-fp32-v1"
 FP32_POLICY_VERSION = "461c-fp16-native-v1"
@@ -612,8 +613,8 @@ def build_engine_from_onnx(
     }
     _atomic_write_json(meta_path_for(engine_file), metadata)
     log.info(
-        "[trt_onnx_builder] built %s (%d B, sha256=%s) in %.2fs",
-        engine_file, engine_bytes, engine_sha[:12], build_seconds,
+        "[trt_onnx_builder] built %s (engine_bytes=%d, sha256=%s, opt_level=%d, workspace_mb=%d) in %.2fs",
+        engine_file, engine_bytes, engine_sha[:12], opt_lvl, used_ws_mb, build_seconds,
     )
     return metadata
 

@@ -376,6 +376,8 @@ class TensorRTEngine:
         self._active_shape: tuple[int, ...] | None = None
 
         self.metadata, serialized = read_engine_file(self.path)
+        self.plan_bytes: int = len(serialized)
+        self.device_memory_size: int | None = None
         try:
             self._cuda = CudaRuntime(device_id)
             # Kept on the instance, not passed inline: TensorRT holds a bare
@@ -401,6 +403,21 @@ class TensorRTEngine:
                     f"(see the preceding [TRT] [E] line for the version it "
                     f"expects)."
                 )
+            raw_dev_mem = getattr(self._engine, "device_memory_size_v2", None)
+            if raw_dev_mem is None:
+                raw_dev_mem = getattr(self._engine, "device_memory_size", None)
+            try:
+                self.device_memory_size = (
+                    int(raw_dev_mem) if raw_dev_mem is not None else None
+                )
+            except (TypeError, ValueError):
+                self.device_memory_size = None
+            log.info(
+                "[tensorrt] deserialized %s (plan_bytes=%d, device_memory_size=%s)",
+                self.path,
+                self.plan_bytes,
+                self.device_memory_size,
+            )
             self._context = self._engine.create_execution_context()
             if self._context is None:
                 raise TensorRTError(f"failed to create TensorRT context: {self.path}")
