@@ -2958,9 +2958,11 @@ def test_m4_extreme_and_non_finite_retry_env_vars_never_overflow(monkeypatch):
 def test_m5_prebuilt_engine_strictly_forbids_dev_shm_under_all_env_overrides(
     tmp_path, monkeypatch
 ):
-    """M5: Prebuilt .engine path filters /dev/shm out of ALL lock candidates
-    (including explicit VOP_TRT_LOAD_LOCK_DIR=/dev/shm/x and TMPDIR=/dev/shm),
-    recording 0 /dev/shm filesystem accesses."""
+    """M5 + S1: Prebuilt .engine path filters /dev/shm out of ALL lock candidates
+    (including explicit VOP_TRT_LOAD_LOCK_DIR=/dev/shm/x and TMPDIR=/dev/shm with
+    tempfile.tempdir=None) without invoking tempfile.gettempdir(), recording 0
+    /dev/shm filesystem accesses across os.open, builtins.open, os.makedirs,
+    and os.path.realpath."""
     import builtins
     import os
 
@@ -2975,30 +2977,59 @@ def test_m5_prebuilt_engine_strictly_forbids_dev_shm_under_all_env_overrides(
 
     shm_touches = []
     real_open = builtins.open
+    real_os_open = os.open
     real_makedirs = os.makedirs
+    real_realpath = os.path.realpath
+
+    def _is_shm_raw(path_obj):
+        s = os.fspath(path_obj)
+        if isinstance(s, bytes):
+            s = s.decode("utf-8", errors="replace")
+        return s == "/dev/shm" or s.startswith("/dev/shm/")
 
     def _guard_open(file, *args, **kwargs):
         s = str(file)
-        if s == "/dev/shm" or s.startswith("/dev/shm/"):
+        if _is_shm_raw(s):
             shm_touches.append(("open", s))
         if s.startswith(str(ro_dir)) and ("a" in str(args[:1]) or "w" in str(args[:1])):
             raise PermissionError("read-only model dir")
         return real_open(file, *args, **kwargs)
 
+    def _guard_os_open(path, *args, **kwargs):
+        if _is_shm_raw(path):
+            shm_touches.append(("os.open", str(path)))
+        return real_os_open(path, *args, **kwargs)
+
     def _guard_makedirs(name, mode=0o777, exist_ok=False):
-        s = str(name)
-        if s == "/dev/shm" or s.startswith("/dev/shm/"):
-            shm_touches.append(("makedirs", s))
+        if _is_shm_raw(name):
+            shm_touches.append(("makedirs", str(name)))
         return real_makedirs(name, mode=mode, exist_ok=exist_ok)
 
+    def _guard_realpath(path, *args, **kwargs):
+        if _is_shm_raw(path):
+            shm_touches.append(("realpath", str(path)))
+        return real_realpath(path, *args, **kwargs)
+
     monkeypatch.setattr(builtins, "open", _guard_open)
+    monkeypatch.setattr(os, "open", _guard_os_open)
     monkeypatch.setattr(os, "makedirs", _guard_makedirs)
+    monkeypatch.setattr(os.path, "realpath", _guard_realpath)
 
     lock_path = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(
         str(engine_path)
     )
     assert not vop_plugin.VideoObjectPerceptionPlugin._is_dev_shm_path(lock_path)
     assert shm_touches == [], f"prebuilt lock touched /dev/shm: {shm_touches}"
+
+    # Also test with VOP_TRT_LOAD_LOCK_DIR unset, read-only engine dir, TMPDIR=/dev/shm,
+    # and tempfile.tempdir=None (previously triggered stdlib tempfile.gettempdir() os.open in /dev/shm).
+    monkeypatch.delenv("VOP_TRT_LOAD_LOCK_DIR", raising=False)
+    monkeypatch.setattr("tempfile.tempdir", None)
+    lock_path2 = vop_plugin.VideoObjectPerceptionPlugin._resolve_prebuilt_load_lock_path(
+        str(engine_path)
+    )
+    assert not vop_plugin.VideoObjectPerceptionPlugin._is_dev_shm_path(lock_path2)
+    assert shm_touches == [], f"prebuilt lock touched /dev/shm without explicit dir: {shm_touches}"
 
     # Full configured prebuilt load also makes 0 /dev/shm accesses.
     plugin = vop_plugin.VideoObjectPerceptionPlugin(

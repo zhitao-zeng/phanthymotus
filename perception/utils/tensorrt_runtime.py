@@ -345,6 +345,25 @@ class CudaRuntime:
         self._check(self._lib.cudaStreamDestroy(stream), "cudaStreamDestroy")
 
 
+def _read_optional_engine_bytes(engine, attr_name: str) -> int | None:
+    """Safely read an optional non-negative finite integer byte count from an engine."""
+    try:
+        raw = getattr(engine, attr_name, None)
+        if raw is None or isinstance(raw, (bool, np.bool_)):
+            return None
+        if isinstance(raw, (int, np.integer)):
+            value = int(raw)
+        elif isinstance(raw, (float, np.floating)):
+            if not math.isfinite(float(raw)) or not float(raw).is_integer():
+                return None
+            value = int(raw)
+        else:
+            return None
+        return value if value >= 0 else None
+    except Exception:
+        return None
+
+
 # ── TensorRT engine ──────────────────────────────────────────────────────────
 
 class TensorRTEngine:
@@ -403,15 +422,10 @@ class TensorRTEngine:
                     f"(see the preceding [TRT] [E] line for the version it "
                     f"expects)."
                 )
-            raw_dev_mem = getattr(self._engine, "device_memory_size_v2", None)
-            if raw_dev_mem is None:
-                raw_dev_mem = getattr(self._engine, "device_memory_size", None)
-            try:
-                self.device_memory_size = (
-                    int(raw_dev_mem) if raw_dev_mem is not None else None
-                )
-            except (TypeError, ValueError):
-                self.device_memory_size = None
+            dev_mem = _read_optional_engine_bytes(self._engine, "device_memory_size_v2")
+            if dev_mem is None:
+                dev_mem = _read_optional_engine_bytes(self._engine, "device_memory_size")
+            self.device_memory_size = dev_mem
             log.info(
                 "[tensorrt] deserialized %s (plan_bytes=%d, device_memory_size=%s)",
                 self.path,

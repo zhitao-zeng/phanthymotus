@@ -1068,13 +1068,10 @@ class VideoObjectPerceptionPlugin:
     @staticmethod
     def _is_dev_shm_path(path: str) -> bool:
         norm = os.path.normpath(os.path.abspath(path))
+        if norm == "/dev/shm" or norm.startswith("/dev/shm/"):
+            return True
         real = os.path.realpath(norm)
-        return (
-            norm == "/dev/shm"
-            or norm.startswith("/dev/shm/")
-            or real == "/dev/shm"
-            or real.startswith("/dev/shm/")
-        )
+        return real == "/dev/shm" or real.startswith("/dev/shm/")
 
     @staticmethod
     def _shm_cleanup_after() -> int:
@@ -1627,7 +1624,8 @@ class VideoObjectPerceptionPlugin:
 
         1. ``VOP_TRT_LOAD_LOCK_DIR`` (explicit writable disk lock dir, rejected if under /dev/shm)
         2. Engine's own directory (``model_dir``) when writable and not under /dev/shm
-        3. ``tempfile.gettempdir()`` (evaluated lazily, rejected if TMPDIR points to /dev/shm)
+        3. ``TMPDIR`` env var (filtered directly without calling ``tempfile.gettempdir()``,
+           which would probe ``/dev/shm`` via ``os.open`` before filtering)
         4. ``/tmp`` / ``/var/tmp`` non-/dev/shm fallbacks
         """
         def _iter_candidates():
@@ -1635,7 +1633,9 @@ class VideoObjectPerceptionPlugin:
             if explicit_lock_dir:
                 yield os.path.join(explicit_lock_dir, "vop_trt_prebuilt_load.lock")
             yield os.path.join(os.path.dirname(os.path.abspath(engine_path)), "load.lock")
-            yield os.path.join(tempfile.gettempdir(), "vop_trt_prebuilt_load.lock")
+            tmpdir_env = os.environ.get("TMPDIR", "").strip()
+            if tmpdir_env:
+                yield os.path.join(tmpdir_env, "vop_trt_prebuilt_load.lock")
             yield os.path.join("/tmp", "vop_trt_prebuilt_load.lock")
             yield os.path.join("/var/tmp", "vop_trt_prebuilt_load.lock")
 

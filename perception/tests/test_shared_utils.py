@@ -445,6 +445,69 @@ def test_engine_logs_device_memory_size_and_plan_bytes_variants(
     assert any("device_memory_size=None" in r.message for r in caplog.records)
     e_none.close()
 
+    # 4) M1 regression: device_memory_size_v2 raising RuntimeError falls back to
+    #    device_memory_size without aborting create_execution_context().
+    class _RaisingV2Engine(_FakeEngine):
+        @property
+        def device_memory_size_v2(self):
+            raise RuntimeError("TRT v2 getter failed")
+
+        device_memory_size = 77777777
+
+    monkeypatch.setattr(
+        module.Runtime, "deserialize_cuda_engine", lambda self, data: _RaisingV2Engine(static=True)
+    )
+    e_raise_v2 = trt_rt.TensorRTEngine(path)
+    assert e_raise_v2.device_memory_size == 77777777
+    assert e_raise_v2._context is not None
+    e_raise_v2.close()
+
+    # 5) M1 regression: non-finite float / bool / bad string / negative values
+    #    on v2 fall back to device_memory_size (or None when both invalid)
+    #    without aborting init.
+    for bad_val in (float("inf"), float("-inf"), float("nan"), True, "not-an-int", -1, 12.5):
+        class _BadV2Engine(_FakeEngine):
+            device_memory_size_v2 = bad_val
+            device_memory_size = 55555555
+
+        monkeypatch.setattr(
+            module.Runtime, "deserialize_cuda_engine", lambda self, data, cls=_BadV2Engine: cls(static=True)
+        )
+        e_bad = trt_rt.TensorRTEngine(path)
+        assert e_bad.device_memory_size == 55555555
+        assert e_bad._context is not None
+        e_bad.close()
+
+    class _BothBadEngine(_FakeEngine):
+        @property
+        def device_memory_size_v2(self):
+            raise RuntimeError("v2 failed")
+
+        @property
+        def device_memory_size(self):
+            return float("inf")
+
+    monkeypatch.setattr(
+        module.Runtime, "deserialize_cuda_engine", lambda self, data: _BothBadEngine(static=True)
+    )
+    e_both = trt_rt.TensorRTEngine(path)
+    assert e_both.device_memory_size is None
+    assert e_both._context is not None
+    e_both.close()
+
+    # 6) Real create_execution_context() failure must STILL propagate.
+    class _FailingCtxEngine(_FakeEngine):
+        device_memory_size_v2 = 1024
+
+        def create_execution_context(self):
+            return None
+
+    monkeypatch.setattr(
+        module.Runtime, "deserialize_cuda_engine", lambda self, data: _FailingCtxEngine(static=True)
+    )
+    with pytest.raises(trt_rt.TensorRTError, match="failed to create TensorRT context"):
+        trt_rt.TensorRTEngine(path)
+
 
 def test_engine_rejects_multi_input(tmp_path, monkeypatch, fake_cuda):
     module = _install_fake_tensorrt(monkeypatch)
