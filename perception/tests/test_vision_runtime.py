@@ -256,6 +256,31 @@ def test_decode_461c_150_row_layout_768_no_outer_nms():
     assert boxes[1].tolist() == pytest.approx([100.0, 100.0, 300.0, 300.0], abs=1e-4)
 
 
+def test_decode_drops_degenerate_boxes_clamped_from_letterbox_pad():
+    """S1 regression: a raw box inside the top letterbox pad on a 640x360 frame
+    ([12, 20, 40, 100, 0.9, 4] at 768x768) clamps to y1=y2=0 and must be dropped,
+    while valid positive-area boxes remain intact."""
+    image = np.zeros((360, 640, 3), dtype=np.uint8)
+    _, meta = letterbox(image, 768, 768)
+    assert meta.pad_y == 168
+
+    pad_only = _rows([12.0, 20.0, 40.0, 100.0, 0.9, 4.0])
+    boxes, scores, classes = decode_detections(pad_only, meta, conf=0.422)
+    assert boxes.shape == (0, 4)
+    assert scores.size == 0 and classes.size == 0
+
+    mixed = _rows(
+        [12.0, 20.0, 40.0, 100.0, 0.9, 4.0],     # collapses to y1=y2=0 -> dropped
+        [120.0, 200.0, 120.0, 300.0, 0.85, 2.0], # zero width -> dropped
+        [120.0, 200.0, 360.0, 440.0, 0.88, 1.0], # valid positive area -> kept
+    )
+    boxes2, scores2, classes2 = decode_detections(mixed, meta, conf=0.422)
+    assert boxes2.shape == (1, 4)
+    assert scores2.tolist() == pytest.approx([0.88], abs=1e-5)
+    assert classes2.tolist() == [1]
+    assert boxes2[0, 2] > boxes2[0, 0] and boxes2[0, 3] > boxes2[0, 1]
+
+
 def test_the_real_seg_layout_decodes():
     """yoloe-26s-seg emits (1, 300, 38): 4 box + score + class + 32 mask coeffs.
 

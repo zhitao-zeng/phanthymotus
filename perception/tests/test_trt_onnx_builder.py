@@ -512,3 +512,51 @@ def test_vop_jp61_bundle_points_to_461c_onnx_strictly_with_no_fallback():
     assert md._is_private_or_loopback_url("http://172.28.4.81:34567/zengzhitao/embodied-ai/foo") is True
     assert md._is_private_or_loopback_url("http://127.0.0.1:8080/x") is True
     assert md._is_private_or_loopback_url("https://www.modelscope.cn/models/foo") is False
+
+
+def test_vop_jp61_bundle_ignores_env_redirect_override(monkeypatch):
+    """S2 regression: VOP_461C_MODEL_BASE_URL env var must NOT redirect vop/jp61."""
+    import importlib
+
+    expected_url = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-20261227-7e3b6c70"
+    monkeypatch.setenv("VOP_461C_MODEL_BASE_URL", "http://example.invalid/evil")
+    reloaded = importlib.reload(md)
+    try:
+        assert reloaded.VOP_461C_BASE == expected_url
+        assert reloaded.VOP_MODEL_BUNDLES["jp61"]["base_url"] == expected_url
+    finally:
+        monkeypatch.delenv("VOP_461C_MODEL_BASE_URL", raising=False)
+        importlib.reload(md)
+
+
+def test_builder_rejects_workspace_below_96mib_and_unknown_fp32_policy(monkeypatch):
+    """M1 regression: workspace_mb < 96 MiB and unknown fp32_policy typos must
+    fail fast across Python API, env vars, and CLI instead of writing misleading cache keys."""
+    monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+    monkeypatch.delenv("VOP_TRT_FP32_POLICY", raising=False)
+
+    with pytest.raises(ValueError, match=">= 96"):
+        tb.resolve_build_policy(workspace_mb=64)
+    with pytest.raises(ValueError, match=">= 96"):
+        tb.compute_build_policy_digest("a" * 64, "10.4.0.26", workspace_mb=64)
+
+    monkeypatch.setenv("VOP_TRT_WORKSPACE_MB", "64")
+    with pytest.raises(ValueError, match=">= 96"):
+        tb.resolve_build_policy()
+    monkeypatch.delenv("VOP_TRT_WORKSPACE_MB", raising=False)
+
+    with pytest.raises(ValueError, match="Unknown fp32_policy_version"):
+        tb.resolve_build_policy(fp32_policy_version="461c-fp16-typo")
+    with pytest.raises(ValueError, match="Unknown fp32_policy_version"):
+        tb.compute_build_policy_digest("a" * 64, "10.4.0.26", fp32_policy_version="e864-fp32-v2")
+
+    monkeypatch.setenv("VOP_TRT_FP32_POLICY", "bogus-policy")
+    with pytest.raises(ValueError, match="Unknown fp32_policy_version"):
+        tb.resolve_build_policy()
+    monkeypatch.delenv("VOP_TRT_FP32_POLICY", raising=False)
+
+    # CLI must also reject <96 MiB and unknown --fp32-policy
+    with pytest.raises(SystemExit):
+        tb._parse_args(["--onnx", "a.onnx", "--engine", "a.engine", "--workspace-mb", "64"])
+    with pytest.raises(SystemExit):
+        tb._parse_args(["--onnx", "a.onnx", "--engine", "a.engine", "--fp32-policy", "bad-policy"])

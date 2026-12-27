@@ -767,6 +767,62 @@ def test_output0_150_rows_no_outer_nms_and_461c_builder_cli(tmp_path, monkeypatc
     assert cmd[cmd.index("--fp32-policy") + 1] == "461c-fp16-native-v1"
 
 
+def test_pad_clamped_zero_area_box_dropped_in_photo_and_stream_paths(tmp_path):
+    """S1 regression: on a 640x360 frame letterboxed to 768x768, raw box
+    [12, 20, 40, 100, 0.9, 4] inside the top pad collapses to y1=y2=0 after
+    unletterbox/clamp and must yield 0 objects in both photo and stream paths."""
+    from plugins.vision_runtime import LetterboxMeta
+
+    meta_640x360 = LetterboxMeta(scale=1.2, pad_x=0, pad_y=168, orig_w=640, orig_h=360)
+
+    class _PadBoxSession:
+        def __init__(self, rows):
+            self._rows = np.asarray(rows, dtype=np.float32)[None]
+            self.input_size = (768, 768)
+
+        def class_names(self):
+            return []
+
+        def infer(self, frame):
+            return [self._rows], meta_640x360
+
+    plugin, executor = _plugin(cfg={"image_roots": [str(tmp_path)]})
+    plugin._vocabulary = ["person", "door", "forklift", "chair", "box"]
+    plugin._model = _PadBoxSession([[12.0, 20.0, 40.0, 100.0, 0.9, 4.0]])
+
+    # Photo path: 0 objects emitted
+    frame_path = _write_frame(tmp_path, marker=frame_bytes(640, 360))
+    res = plugin.dispatch("vop", {
+        "action": "recognize_by_photo",
+        "image_path": frame_path,
+    })
+    assert res["ok"] is True
+    assert res["count"] == 0
+    assert res["objects"] == []
+
+    # Stream path: 0 objects emitted
+    node = _node_with(plugin, executor)
+    node._image_cb(_FakeCompressedImage(frame_bytes(640, 360)))
+    pub = node.publishers[0]
+    assert _wait_until(lambda: bool(pub.messages))
+    payload = json.loads(pub.messages[-1])
+    assert payload["count"] == 0
+    assert payload["objects"] == []
+
+    # Mixed with a valid positive-area box: only the valid box survives
+    plugin._model = _PadBoxSession([
+        [12.0, 20.0, 40.0, 100.0, 0.9, 4.0],
+        [120.0, 200.0, 360.0, 440.0, 0.88, 1.0],
+    ])
+    res2 = plugin.dispatch("vop", {
+        "action": "recognize_by_photo",
+        "image_path": frame_path,
+    })
+    assert res2["ok"] is True
+    assert res2["count"] == 1
+    assert res2["objects"][0]["name"] == "door"
+
+
 def test_serial_shared_cache_leader_builds_once_and_followers_reuse(tmp_path, monkeypatch):
     """Multi-container launch sharing /dev/shm must download & build ONNX exactly once,
     reuse the verified engine on followers, and serialize VisionEngineSession loading."""

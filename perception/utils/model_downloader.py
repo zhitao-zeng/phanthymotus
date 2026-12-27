@@ -1367,10 +1367,8 @@ _VOP_VOCAB = {
     "sha256": "5aaa0f34df07fff0037318c4100f40bf55b62beb439b89f60b6641924f17fd3b",
 }
 
-VOP_461C_BASE = os.environ.get(
-    "VOP_461C_MODEL_BASE_URL",
-    "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-20261227-7e3b6c70",
-)
+# Strictly pinned immutable LAN JuiceFS release (zero env-redirect or mirror fallback).
+VOP_461C_BASE = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-20261227-7e3b6c70"
 
 VOP_MODEL_BUNDLES = {
     "jp61": {

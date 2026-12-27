@@ -36,12 +36,14 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+MIN_WORKSPACE_MB = 96
 DEFAULT_WORKSPACE_MB = 96
 FALLBACK_WORKSPACE_MB = 96
 DEFAULT_OPT_LEVEL = 0
 DEFAULT_TF32 = False
 LEGACY_FP32_POLICY_VERSION = "e864-fp32-v1"
 FP32_POLICY_VERSION = "461c-fp16-native-v1"
+ALLOWED_FP32_POLICIES = frozenset((FP32_POLICY_VERSION, LEGACY_FP32_POLICY_VERSION))
 
 # Subgraph name fragments identified by FP16 activation-range audit on dual-branch
 # OV-DEIM-M + YOLOE26s (e864): decoder RMSNorm Pow hits 1.62e6 (>65504 FP16 max),
@@ -114,10 +116,20 @@ def resolve_build_policy(
         else int(os.environ.get("VOP_TRT_OPT_LEVEL", str(DEFAULT_OPT_LEVEL)))
     )
     policy_ver = (
-        str(fp32_policy_version)
+        str(fp32_policy_version).strip()
         if fp32_policy_version is not None
         else (os.environ.get("VOP_TRT_FP32_POLICY", "").strip() or FP32_POLICY_VERSION)
     )
+    if ws_mb < MIN_WORKSPACE_MB:
+        raise ValueError(
+            f"workspace_mb must be >= {MIN_WORKSPACE_MB} MiB (got {ws_mb}); "
+            "smaller workspaces fail TensorRT 10.4 tactic selection"
+        )
+    if policy_ver not in ALLOWED_FP32_POLICIES:
+        raise ValueError(
+            f"Unknown fp32_policy_version {policy_ver!r}; "
+            f"expected one of {sorted(ALLOWED_FP32_POLICIES)}"
+        )
     return {
         "fp16": bool(fp16),
         "tf32": use_tf32,
@@ -619,8 +631,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-tf32", dest="tf32", action="store_false")
     parser.add_argument("--workspace-mb", type=int, default=None)
     parser.add_argument("--opt-level", type=int, default=None)
-    parser.add_argument("--fp32-policy", default=None)
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--fp32-policy",
+        default=None,
+        choices=sorted(ALLOWED_FP32_POLICIES),
+    )
+    args = parser.parse_args(argv)
+    if args.workspace_mb is not None and args.workspace_mb < MIN_WORKSPACE_MB:
+        parser.error(
+            f"--workspace-mb must be >= {MIN_WORKSPACE_MB} (got {args.workspace_mb})"
+        )
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

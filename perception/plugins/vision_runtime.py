@@ -253,8 +253,15 @@ def decode_detections(outputs, meta: LetterboxMeta, conf: float) -> tuple[np.nda
         return empty, np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int32)
 
     kept = rows[keep]
+    boxes = undo_letterbox(kept[:, :4], meta)
+    # Drop degenerate zero/negative-area boxes (e.g. raw predictions inside
+    # the letterbox padding band that collapse onto a frame edge when clipped).
+    valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+    if not valid.all():
+        boxes = boxes[valid]
+        kept = kept[valid]
     return (
-        undo_letterbox(kept[:, :4], meta),
+        boxes,
         kept[:, 4].astype(np.float32),
         kept[:, 5].astype(np.int32),
     )
