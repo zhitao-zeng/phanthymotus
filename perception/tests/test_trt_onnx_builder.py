@@ -501,17 +501,18 @@ def test_policy_digest_changes_for_every_build_policy_knob(monkeypatch):
 
 # ── bundle & private LAN direct-connect tests ────────────────────────────────
 
-def test_vop_jp61_bundle_points_to_461c_lighter_onnx_strictly_with_no_fallback():
+def test_vop_jp61_bundle_points_to_461c_fp32_onnx_strictly_with_no_fallback():
     jp61 = md.VOP_MODEL_BUNDLES["jp61"]
     # Single immutable LAN URL string (no multi-source fallback to ModelScope/HF/old models)
     assert isinstance(jp61["base_url"], str)
     assert "172.28.4.81:34567" in jp61["base_url"]
-    assert "vop-461c-lighter-20261227-714fffc9" in jp61["base_url"]
+    assert "vop-461c-fp32-20261227-09daf813" in jp61["base_url"]
+    assert "714fffc9" not in jp61["base_url"]
     assert "e864" not in jp61["base_url"] and "f682" not in jp61["base_url"]
     assert set(jp61["files"].keys()) == {"detector.onnx", "vocab.json"}
-    assert jp61["files"]["detector.onnx"]["size"] == 62660638
+    assert jp61["files"]["detector.onnx"]["size"] == 120084641
     assert jp61["files"]["detector.onnx"]["sha256"] == (
-        "714fffc933accaab5f59d868f319e05a13e0d71675aea751616f5fd49c907eba"
+        "09daf813da9ea4870011040cae1783cba9315d77abf951549866a580de2f2199"
     )
     assert jp61["files"]["vocab.json"]["size"] == 3446
     assert jp61["files"]["vocab.json"]["sha256"] == (
@@ -526,7 +527,7 @@ def test_vop_jp61_bundle_ignores_env_redirect_override(monkeypatch):
     """S2 regression: VOP_461C_MODEL_BASE_URL env var must NOT redirect vop/jp61."""
     import importlib
 
-    expected_url = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-lighter-20261227-714fffc9"
+    expected_url = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-fp32-20261227-09daf813"
     monkeypatch.setenv("VOP_461C_MODEL_BASE_URL", "http://example.invalid/evil")
     reloaded = importlib.reload(md)
     try:

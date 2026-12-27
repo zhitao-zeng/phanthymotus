@@ -693,9 +693,14 @@ ENV PYTHONUNBUFFERED=1
 # ANSI colour codes are control bytes; in a non-tty container log they are
 # exactly the "garbage characters" that make `docker logs` unreadable.
 ENV RCUTILS_COLORIZED_OUTPUT=0
-# Bound glibc malloc arenas and CPU thread pools for multi-container Jetson
-# co-residency, and defer CUDA module loading until first kernel use.
+# Bound glibc malloc arenas, disable dynamic mmap_threshold ratcheting (so
+# multi-MiB cv2.imdecode buffers on variable-resolution photos unmap back to
+# the OS immediately via standard glibc env tuning), bound CPU thread pools for
+# multi-container Jetson co-residency, and defer CUDA module loading until
+# first kernel use.
 ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
     OMP_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     CUDA_MODULE_LOADING=LAZY

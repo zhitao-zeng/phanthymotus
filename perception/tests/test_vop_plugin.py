@@ -757,7 +757,7 @@ def test_output0_150_rows_no_outer_nms_and_461c_lighter_builder_cli(tmp_path, mo
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
     vop_plugin.VideoObjectPerceptionPlugin._run_trt_onnx_builder(
-        "/tmp/detector.onnx", "/tmp/detector.engine", "714fffc9" * 8
+        "/tmp/detector.onnx", "/tmp/detector.engine", "09daf813" * 8
     )
     cmd = captured["cmd"]
     assert "--fp16" in cmd
@@ -765,6 +765,32 @@ def test_output0_150_rows_no_outer_nms_and_461c_lighter_builder_cli(tmp_path, mo
     assert cmd[cmd.index("--workspace-mb") + 1] == "384"
     assert cmd[cmd.index("--opt-level") + 1] == "1"
     assert cmd[cmd.index("--fp32-policy") + 1] == "461c-fp16-native-v1"
+
+
+def test_jetson_dockerfile_pins_glibc_mmap_thresholds_and_forbids_malloc_trim():
+    """Verify Dockerfile.jetson disables glibc dynamic mmap_threshold ratcheting
+    for multi-MiB cv2.imdecode buffers (without ctypes malloc_trim(0))."""
+    from pathlib import Path
+
+    perception_dir = Path(__file__).resolve().parents[1]
+    dockerfile_text = (perception_dir / "Dockerfile.jetson").read_text(encoding="utf-8")
+    assert "MALLOC_ARENA_MAX=2" in dockerfile_text
+    assert "MALLOC_MMAP_THRESHOLD_=131072" in dockerfile_text
+    assert "MALLOC_TRIM_THRESHOLD_=131072" in dockerfile_text
+    assert "OMP_NUM_THREADS=1" in dockerfile_text
+    assert "OPENBLAS_NUM_THREADS=1" in dockerfile_text
+    assert "CUDA_MODULE_LOADING=LAZY" in dockerfile_text
+
+    # Safety redline: ZERO ctypes malloc_trim(0) in VOP runtime or Dockerfile.
+    for rel in (
+        "Dockerfile.jetson",
+        "plugins/vop.py",
+        "plugins/vision_runtime.py",
+        "utils/tensorrt_runtime.py",
+        "utils/trt_onnx_builder.py",
+    ):
+        src = (perception_dir / rel).read_text(encoding="utf-8")
+        assert "malloc_trim" not in src, f"forbidden malloc_trim found in {rel}"
 
 
 def test_vop_engine_ready_log_includes_device_memory_size_plan_bytes_and_trt_knobs(

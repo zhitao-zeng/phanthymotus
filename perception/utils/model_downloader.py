@@ -1368,15 +1368,15 @@ _VOP_VOCAB = {
 }
 
 # Strictly pinned immutable LAN JuiceFS release (zero env-redirect or mirror fallback).
-VOP_461C_BASE = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-lighter-20261227-714fffc9"
+VOP_461C_BASE = "http://172.28.4.81:34567/zengzhitao/embodied-ai/vop-461c-fp32-20261227-09daf813"
 
 VOP_MODEL_BUNDLES = {
     "jp61": {
         "base_url": VOP_461C_BASE,
         "files": {
             "detector.onnx": {
-                "size": 62660638,
-                "sha256": "714fffc933accaab5f59d868f319e05a13e0d71675aea751616f5fd49c907eba",
+                "size": 120084641,
+                "sha256": "09daf813da9ea4870011040cae1783cba9315d77abf951549866a580de2f2199",
             },
             "vocab.json": {
                 "size": 3446,
